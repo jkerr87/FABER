@@ -19,7 +19,8 @@ defaults = struct('epochUTC',datetime(2038,2,1,'TimeZone','UTC'), ...
     'useGMAT',true,'useToolbox',false,'sunlightRpoTrials',120, ...
     'sunlightRpoSearchLimit',12,'taxiDepartureSearch_min',0:15:180, ...
     'sweepHoldStrategies',[0 0;1 2;2 2;3 3],'captureActive_min',5, ...
-    'assemblyModuleIndices',1:5,'assemblyTimelineDetails',true);
+    'assemblyModuleIndices',1:5,'assemblyTimelineDetails',true, ...
+    'rangoStaysOnHost',true,'rangoInstallationsPerVisit',3,'assemblyVisitsPerDelivery',6);
 
 if ~isfield(cfg,'retrievals')
     cfg.retrievals = struct('moduleId',{'A','B','C','D','E'}, ...
@@ -34,17 +35,24 @@ cfg.outputFolder = outputFolder;
 study = run_faber_environment(budget,cfg);
 trials = study.scheduleSweep;
 study.convergence = table();
+
 for strategy = unique(trials.Strategy)'
     group = trials(trials.Strategy==strategy,:);
+
     stages = unique([1 1;ceil([.25;.5;.75;1]* ...
         [max(group.CandidateRank) max(group.DepartureRank)])],'rows','stable');
+
     previous = NaN;
+
     for j = 1:size(stages,1)
+
         included = group.CandidateRank<=stages(j,1) & group.DepartureRank<=stages(j,2);
         accepted = included & group.ScheduleAccepted;
         dv = group.TaxiDV_mps(accepted)+group.KikiFleetDV_mps(accepted);
         best = NaN; p95 = NaN;
+
         if ~isempty(dv), best = min(dv); p95 = prctile(dv,95); end
+
         row = table(strategy,group.TaxiExtraHomingHolds(1),group.AssemblyExtraHolds(1), ...
             stages(j,1),stages(j,2),nnz(included),nnz(accepted), ...
             nnz(accepted)/nnz(included),best,best-previous,p95, ...

@@ -2,15 +2,16 @@ function cfg = FABER_phaseA_defaults()
 % Return shared assumptions for the Phase A budget and round-trip study.
 cfg = struct();
 
-% cfg.h_target_km = 680.12;
-% cfg.i_target_deg = 98.12;
-% cfg.hClientSpread_km = 72.84;
-% cfg.iClientSpread_deg = 0.31;
+cfg.h_target_km = 680.12;
+cfg.i_target_deg = 98.12;
+cfg.hClientSpread_km = 72.84;
+cfg.iClientSpread_deg = 0.31;
 
-cfg.h_target_km = 457.25;
-cfg.i_target_deg = 51.02;
-cfg.hClientSpread_km = 67.47;
-cfg.iClientSpread_deg = 2.81;
+% cfg.h_target_km = 457.25;
+% cfg.i_target_deg = 51.02;
+% cfg.hClientSpread_km = 67.47;
+% cfg.iClientSpread_deg = 2.81;
+% cfg.iClientSpread_deg = 1.5;
 
 cfg.missionYears = 7;
 cfg.taxiParkingYears = cfg.missionYears; % Continuous-parking exposure until a duty cycle is supplied.

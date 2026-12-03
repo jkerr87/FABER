@@ -18,30 +18,40 @@ solar = FABER_environment_solar(cfg.epochUTC,cfg.maxDays,cfg.useToolbox,gmatClus
 
 % Preserve the unretimed Phase A reference alongside the gated schedule.
 reference = FABER_environment_schedule(budget,cfg,solar,mu,Re,false);
-plan = FABER_environment_schedule(budget,cfg,solar,mu,Re,true);
 planning = struct('Candidates',0,'Diagnostic',"",'SelectedTrial',NaN,'UsedAlternate',false,'DepartureDelay_min',0,'DepartureTrials',0);
 departureBudget = budget;
 scheduleCfg = cfg;
 sweep = table();
+
 if ~isempty(cfg.sweepHoldStrategies)
     [plan,departureBudget,scheduleCfg,sweep,planning] = ...
-        sweepSchedules(budget,cfg,solar,mu,Re,plan,planning);
-elseif cfg.replanSunlightRPO && any(plan.retrievalSummary.Status~="Delivered")
+        sweepSchedules(budget,cfg,solar,mu,Re,planning);
+else
+    plan = FABER_environment_schedule(budget,cfg,solar,mu,Re,true);
+end
+if isempty(sweep) && cfg.replanSunlightRPO && any(plan.retrievalSummary.Status~="Delivered")
+
     [screen,diagnostic] = FABER_environment_rpo_candidates(budget,cfg,mu/1e9,Re/1000);
     planning.Candidates = diagnostic.Candidates;
     planning.Diagnostic = diagnostic.Diagnostic;
     best = rpoProgress(plan);
+
     if diagnostic.Candidates>0
+
         for i = diagnostic.CandidateIds(1:min(end,cfg.sunlightRpoSearchLimit))'
+            
             screen.RPO_MC.SelectedCycle = i;
             candidate = FABER_environment_schedule(screen,cfg,solar,mu,Re,true);
             score = rpoProgress(candidate);
+            
             if score>best
+                
                 plan = candidate;
                 departureBudget = screen;
                 best = score;
                 planning.SelectedTrial = i;
                 planning.UsedAlternate = true;
+
             end
             if all(candidate.retrievalSummary.Status=="Delivered"), break; end
         end
@@ -67,8 +77,11 @@ if isempty(sweep) && any(plan.retrievalSummary.Status~="Delivered") && ...
     end
 end
 names = ["Taxi","Atlante","Kiki 1","Kiki 2","Rango 1","Rango 2"];
-if cfg.chargeAsNeeded && ~isempty(plan.assemblySorties)
-    for attempt = 1:3*numel(cfg.assemblyModuleIndices)
+kikiTrials = table();
+if ~isempty(cfg.kikiDepartureSearch_min)
+    [plan,scheduleCfg,kikiTrials] = searchKikiDepartures(departureBudget,scheduleCfg,solar,mu,Re,names);
+elseif cfg.chargeAsNeeded && ~isempty(plan.assemblySorties)
+    for attempt = 1:3*size(cfg.assemblyCharge_min,1)
         [powerEdges,powerMid] = sampleTimes(plan,cfg.sampleStep_s);
         powerStates = sampledTracks(plan,powerMid,names);
         [powerSun,powerAspect] = lighting(solar,powerMid,powerStates,cfg,Re);
@@ -76,12 +89,19 @@ if cfg.chargeAsNeeded && ~isempty(plan.assemblySorties)
             names,budget.cfg.missionYears);
         chargePlan = nextSortieCharge(plan.assemblySorties,dispatch,powerSummary,scheduleCfg);
         if isequal(chargePlan,scheduleCfg.assemblyCharge_min), break; end
+        fprintf('EPS recharge adjustment %d of %d. Rechecking the schedule.\n', ...
+            attempt,3*size(cfg.assemblyCharge_min,1));
         scheduleCfg.assemblyCharge_min = chargePlan;
         plan = FABER_environment_schedule(departureBudget,scheduleCfg,solar,mu,Re,true);
     end
 end
 cfg.assemblyCharge_min = scheduleCfg.assemblyCharge_min;
+cfg.kikiFollowupDelay_min = scheduleCfg.kikiFollowupDelay_min;
+cfg.kikiChargeByVisit_min = scheduleCfg.kikiChargeByVisit_min;
+cfg.rangoHostChargeByVisit_min = scheduleCfg.rangoHostChargeByVisit_min;
+cfg.rangoInitialHostChargeByVisit_min = scheduleCfg.rangoInitialHostChargeByVisit_min;
 cfg.taxiInitialWait_s = scheduleCfg.taxiInitialWait_s;
+cfg.kikiStartShift_min = scheduleCfg.kikiStartShift_min;
 cfg.rpoExtraHomingHolds = scheduleCfg.rpoExtraHomingHolds;
 cfg.assemblyExtraHolds = scheduleCfg.assemblyExtraHolds;
 [edges,mid] = sampleTimes(plan,cfg.sampleStep_s);
@@ -110,6 +130,7 @@ lightingSummary = table(names',sum(diff(edges).*(combined>=1-1e-9),1)'/60, ...
 
 [eps,epsSummary,lifetime,cycles,charge,batteryHistogram] = runEPS(cfg,plan,edges, ...
     combined,aspect,names,budget.cfg.missionYears);
+
 out = struct('options',cfg,'lightingSource',solar.source,'toolboxDiagnostic',toolboxDiagnostic, ...
     'events',eventLighting(plan.events,cfg,edges,names,combined,aspect), ...
     'links',withUTC(plan.links,cfg.epochUTC), ...
@@ -131,31 +152,55 @@ out = struct('options',cfg,'lightingSource',solar.source,'toolboxDiagnostic',too
     'assemblyHoldKOZ_m',plan.assemblyHoldKOZ_m, ...
     'rpoPlanning',planning, ...
     'assemblyReferencePaths',{assemblyPaths(budget,cfg.assemblyModuleIndices)});
+
+
 out.gmatEclipseIntervals = solar.gmatEclipseIntervals;
 out.scheduleSweep = sweep;
+out.kikiDepartureTrials = kikiTrials;
+targetPct = 100*cfg.rangoChargeTargetSoC;
+partial = cfg.chargeRangoAfterBatch & startsWith(charge.Sender,"Kiki") & ...
+    startsWith(charge.Receiver,"Rango") & charge.EndSoC_pct<targetPct-1e-7;
+for i = find(partial)'
+    out.openItems(end+1,:) = {charge.Receiver(i),"Rango charge target before handover", ...
+        charge.End_s(i),sprintf('Rango reached %.2f%% SoC. Cargo handover requires %.2f%%.', ...
+        charge.EndSoC_pct(i),targetPct)};
+end
 out.openItems.UTC = cfg.epochUTC+seconds(out.openItems.Epoch_s);
 out.assemblyHoldPoints.ArrivalUTC = cfg.epochUTC+seconds(out.assemblyHoldPoints.Arrival_s);
 out.assemblyHoldPoints.RequiredKOZ_m = repmat(plan.assemblyHoldKOZ_m,height(out.assemblyHoldPoints),1);
 out.scheduleReady = isempty(plan.issues) && ~any(scheduledViolations,'all');
-out.epsReady = all(epsSummary.Pass);
+out.rangoRechargeIntervals = table();
+out.rangoMissedCharge = table();
+if cfg.rangoServiceByDeadline
+    [out.rangoRechargeIntervals,out.rangoMissedCharge] = rangoChargeAudit( ...
+        cfg,plan,eps,edges,combined,aspect,names,budget.cfg.missionYears);
+    disp(out.rangoRechargeIntervals);
+    disp(out.rangoMissedCharge);
+end
+out.epsReady = all(epsSummary.Pass) && ~any(partial);
 out.turnaroundReady = all(epsSummary.EndTargetPass);
 out.ready = out.scheduleReady && out.epsReady;
 out.figures = gobjects(0);
 out.figureTabs = gobjects(0);
+
 if cfg.makePlots
     [out.figures,out.figureTabs] = FABER_environment_plots(out,plan,reference,solar,names,Re);
 end
+
 if strlength(cfg.outputFolder)>0
     saveOutputs(out);
 end
+
 disp(out.retrievalSummary);
 disp(out.lightingSummary);
 disp(out.epsSummary);
+
 if ~isempty(out.openItems), disp(out.openItems); end
 end
 
 function minutes = nextSortieCharge(sorties,run,summary,cfg)
 minutes = cfg.assemblyCharge_min;
+if cfg.chargeRangoAfterBatch && ~cfg.allowEarlyKikiTopup, return; end
 floorEnergy = min(run.E,[],1)-summary.MinReserveMargin_kWh';
 for i = 1:height(sorties)
     row = sorties(i,:);
@@ -171,7 +216,7 @@ for i = 1:height(sorties)
     required = max(floorEnergy(v)-min(run.E(start:finish,v)-unmet,[],1),0);
     headroom = max(run.EOL(v)-run.E(start,v),0);
     required = min(required,headroom);
-    if ~cfg.retainRangoForRelocations, required(2) = 0; end
+    if ~cfg.retainRangoForRelocations || cfg.rangoStaysOnHost, required(2) = 0; end
     if all(required<1e-5), continue; end
 
     rate = min(max(run.assemblyChargeNet_kW,0),run.chargeLimit(start,v))*0.85;
@@ -184,6 +229,417 @@ for i = 1:height(sorties)
         return;
     end
 end
+end
+
+function [plan,settings,trials] = searchKikiDepartures(budget,settings,solar,mu,Re,names)
+% Evaluate a prefix of the campaign so later activities cannot mask a failure.
+count = size(settings.assemblyCharge_min,1);
+settings.assemblyVisitLimit = 0;
+plan = FABER_environment_schedule(budget,settings,solar,mu,Re,true);
+trials = table('Size',[0 24], ...
+    'VariableTypes',{'double','double','double','double','double','double','logical','logical','logical','logical', ...
+        'string','double','string','double','double','double','double','logical','string', ...
+        'double','double','logical','double','double'}, ...
+    'VariableNames',{'Visit','Delay_min','HostCharge_min','MinReserveMargin_kWh', ...
+    'RangoTarget_pct','RangoEndCharge_pct','RangoTargetPass','FullRangoCharge','SunlightPass','Accepted', ...
+    'LimitingVehicle','MinReserveEpoch_min','LimitingActivity','UnservedEnergy_kWh','MissingCharge_kWh', ...
+    'KikiFirstAtlanteCharge_min','KikiSecondAtlanteCharge_min','KikiAtlanteChargeTargetPass','FailureDetail', ...
+    'RangoInitialHostCharge_min','RangoFirstHandoverSoC_pct','RangoFirstHandoverFull','RangoReserveDeadline_s','RangoChargeStart_s'});
+waveSize = 1;
+if settings.rangoServiceByDeadline, waveSize = numel(settings.assemblyPair); end
+for firstJob = 1:waveSize:count
+    jobs = firstJob:min(count,firstJob+waveSize-1);
+    job = firstJob;
+    accepted = false;
+    blockedEpoch = NaN;
+    delays = settings.kikiDepartureSearch_min(:);
+    delaySets = repmat(delays,1,numel(jobs));
+    if numel(jobs)>1
+        delaySets = unique([delaySets;zeros(size(delays)) delays;delays zeros(size(delays))],'rows','stable');
+        [~,rank] = sort(max(delaySets,[],2)+sum(delaySets,2)/10000);
+        delaySets = delaySets(rank,:);
+    end
+    urgency = [];
+    while ~isempty(delaySets)
+        if ~isempty(urgency)
+            [~,rank] = sortrows([max(delaySets,[],2) delaySets(:,urgency)]);
+            delaySets = delaySets(rank,:);
+        end
+        delaysThisTrial = delaySets(1,:);
+        delaySets(1,:) = [];
+        trial = settings;
+        trial.assemblyVisitLimit = jobs(end);
+        trial.kikiFollowupDelay_min(jobs) = delaysThisTrial;
+        priorOrder = plan.assemblySorties.Queue.';
+        serviceOrder = jobs;
+        deadlines = nan(size(jobs));
+        if firstJob>1 && waveSize>1
+            trial.assemblyVisitOrder = [priorOrder jobs];
+        end
+        fprintf('Live Kiki visits %s of %d: departure delays %s min.\n', ...
+            mat2str(jobs),count,mat2str(delaysThisTrial));
+        % Retiming recharge can move the next transfer into a different
+        % sunlight window. Rebuild and dispatch after each sizing update.
+
+        for sizing = 1:10
+            candidate = FABER_environment_schedule(budget,trial,solar,mu,Re,true);
+            rows = cell(1,numel(jobs));
+            if ~all(ismember(jobs,candidate.assemblySorties.Queue))
+                break;
+            end
+            if isnan(blockedEpoch), blockedEpoch = min(candidate.assemblySorties.LoadStart_s); end
+            [edges,mid] = sampleTimes(candidate,trial.sampleStep_s);
+            [states,required] = sampledTracks(candidate,mid,names);
+            [sun,aspect] = lighting(solar,mid,states,trial,Re);
+            dispatch = runEPS(trial,candidate,edges,sun,aspect,names,budget.cfg.missionYears);
+            if firstJob>1 && numel(jobs)>1 && sizing==1
+                [serviceOrder,deadlines] = orderRangoServices(candidate,trial,jobs,dispatch,edges,sun,aspect,names,budget.cfg.missionYears);
+                [~,urgency] = ismember(serviceOrder,jobs);
+                trial.assemblyVisitOrder = [priorOrder serviceOrder];
+                if ~isequal(serviceOrder,jobs), continue; end
+            end
+            updated = trial;
+            waveAccepted = true;
+            for j = 1:numel(serviceOrder)
+                job = serviceOrder(j);
+                chargeTargetPass = ~trial.kikiChargeAfterEveryRoundTrip;
+                initialChargePass = ~trial.rangoRechargeBeforeHandover;
+                initialSoC = NaN;
+                sortie = candidate.assemblySorties(candidate.assemblySorties.Queue==job,:);
+                hostCharges = find(candidate.links.Kind=="Charge" & ...
+                    candidate.links.Sender=="Kiki "+sortie.Pair & ...
+                    candidate.links.Receiver=="Rango "+sortie.Pair & ...
+                    candidate.links.Start_s>=sortie.LoadStart_s & ...
+                    candidate.links.End_s<=sortie.BerthEnd_s);
+                if isempty(hostCharges), waveAccepted = false; continue; end
+                charge = hostCharges(end);
+                a = find(edges==candidate.links.Start_s(charge),1);
+                z = find(edges==candidate.links.End_s(charge),1);
+                rango = sortie.Pair+4;
+                rate = 0.85*min(dispatch.assemblyChargeNet_kW(2),dispatch.chargeLimit(a,rango));
+                initialChargePass = initialChargePass || numel(hostCharges)==1;
+                if trial.rangoRechargeBeforeHandover && numel(hostCharges)==2
+                    first = hostCharges(1);
+                    firstStart = find(edges==candidate.links.Start_s(first),1);
+                    firstEnd = candidate.links.End_s(first);
+                    receiving = candidate.events.Vehicle==names(sortie.Pair+2) & ...
+                        endsWith(candidate.events.Activity," handover to Rango") & ...
+                        candidate.events.Start_s>=firstEnd & ...
+                        candidate.events.Start_s<candidate.links.Start_s(charge);
+                    handover = min([candidate.events.Start_s(receiving);Inf]);
+                    if isfinite(handover)
+                        initialSoC = dispatch.soc(edges==handover,rango);
+                        initialChargePass = initialSoC>=100-1e-7;
+                    end
+                    firstRate = 0.85*min(dispatch.assemblyChargeNet_kW(2),dispatch.chargeLimit(firstStart,rango));
+                    if firstRate>0 && (~initialChargePass || sizing==1)
+                        deficit = max(0,dispatch.EOL(rango)-dispatch.E(firstStart,rango));
+                        updated.rangoInitialHostChargeByVisit_min(job) = max(0.5,ceil(120*deficit/firstRate)/2);
+                    end
+                end
+                if rate>0
+                    target = trial.rangoChargeTargetSoC*dispatch.EOL(rango);
+                    newMinutes = max(0.5,ceil(120*max(0,target-dispatch.E(a,rango))/rate)/2);
+                    if dispatch.soc(z,rango)<100*trial.rangoChargeTargetSoC-1e-7 || sizing==1
+                        updated.rangoHostChargeByVisit_min(job) = max(newMinutes,0.5);
+                    end
+                end
+                if trial.kikiChargeAfterEveryRoundTrip
+                    kiki = sortie.Pair+2;
+                    links = candidate.links;
+                    dock = find(links.Kind=="Charge" & links.Sender=="Atlante" & ...
+                        links.Receiver==names(kiki) & links.Start_s>=sortie.LoadStart_s);
+                    [~,order] = sort(links.Start_s(dock));
+                    dock = dock(order);
+                    expectedStops = 1+(numel(hostCharges)==2 || ~trial.rangoServiceByDeadline);
+                    chargeTargetPass = numel(dock)==expectedStops;
+                    if chargeTargetPass
+                        for stop = 1:numel(dock)
+                            startEdge = find(edges==links.Start_s(dock(stop)),1);
+                            endEdge = find(edges==links.End_s(dock(stop)),1);
+                            kikiRate = 0.85*min(dispatch.assemblyChargeNet_kW(1),dispatch.chargeLimit(startEdge,kiki));
+                            fullAtBerth = dispatch.soc(endEdge,kiki)>=100-1e-7;
+                            chargeTargetPass = chargeTargetPass && fullAtBerth;
+                            if kikiRate>0 && (~fullAtBerth || sizing==1)
+                                deficit = max(0,dispatch.EOL(kiki)-dispatch.E(startEdge,kiki));
+                                updated.kikiChargeByVisit_min(job,stop+2-expectedStops) = max(0.5,ceil(120*deficit/kikiRate)/2);
+                            end
+                        end
+                    end
+                end
+            margin = NaN;
+            endSoC = NaN;
+            targetPass = false;
+            full = false;
+            sunPass = false;
+            limitingVehicle = "";
+            reserveEpoch = NaN;
+            limitingActivity = "";
+            unservedEnergy = NaN;
+            missingCharge = NaN;
+            failureDetail = "";
+            if ~isempty(charge)
+                v = 2:6;
+                cutoff = sortie.BerthEnd_s;
+                if trial.kikiChargeAfterEveryRoundTrip && chargeTargetPass
+                    cutoff = max(cutoff,links.End_s(dock(end)));
+                end
+                if ~isempty(trial.assemblyPairStagger_min)
+                    cutoff = max([cutoff;candidate.assemblySorties.BerthEnd_s]);
+                    if trial.kikiChargeAfterEveryRoundTrip && chargeTargetPass
+                        atlanteCharges = links.Kind=="Charge" & links.Sender=="Atlante" & ...
+                            ismember(links.Receiver,names(3:4));
+                        cutoff = max([cutoff;links.End_s(atlanteCharges)]);
+                    end
+                end
+                samples = edges(2:end)<=cutoff;
+                reserveMargins = min(dispatch.E(1:end-1,v),dispatch.E(2:end,v)) - ...
+                    dispatch.floorEnergy(:,v)-dispatch.safeReserve_kWh(v);
+                reserveMargins = reserveMargins(samples,:);
+                [margin,index] = min(reserveMargins(:));
+                [epochIndex,vehicleIndex] = ind2sub(size(reserveMargins),index);
+                limitingVehicle = names(v(vehicleIndex));
+                intervalsUpToReturn = find(samples);
+                precedingInterval = intervalsUpToReturn(epochIndex);
+                reserveEpoch = edges(precedingInterval+1)/60;
+                events = candidate.events;
+                active = events.Vehicle==limitingVehicle & events.Start_s<=mid(precedingInterval) & ...
+                    events.End_s>mid(precedingInterval);
+                if any(active), limitingActivity = events.Activity(find(active,1,'last')); end
+                unservedEnergy = sum(dispatch.unserved(samples,v).*dispatch.dt_h(samples),'all');
+                missingCharge = sum(dispatch.missingLink(samples,v).*dispatch.dt_h(samples),'all');
+                endSoC = dispatch.soc(z,rango);
+                full = endSoC>=100-1e-7;
+                targetPass = endSoC>=100*trial.rangoChargeTargetSoC-1e-7;
+                sunPass = ~any(required(samples,v) & ...
+                    (~isfinite(sun(samples,v)) | sun(samples,v)<trial.sunRequiredFraction),'all');
+                accepted = targetPass && initialChargePass && chargeTargetPass && sunPass && margin>=-1e-7 && ...
+                    ~any(dispatch.unserved(samples,v)>1e-7,'all') && ...
+                    ~any(dispatch.missingLink(samples,v)>1e-7,'all');
+                if ~accepted
+                    failureDetail = describeRejectedDeparture(dispatch,candidate.links,edges,cutoff, ...
+                        names,sortie,trial,charge,z,targetPass,chargeTargetPass,sunPass);
+                    if ~initialChargePass
+                        if isfinite(initialSoC)
+                            deficit = dispatch.EOL(rango)*(1-initialSoC/100);
+                            firstIssue = sprintf('%s needs %.4f kWh more stored energy before the first handover.', ...
+                                names(rango),deficit);
+                        else
+                            firstIssue = names(rango)+" has no verified charge before the first handover.";
+                        end
+                        failureDetail = string(firstIssue)+" "+failureDetail;
+                    end
+                end
+            elseif ~isempty(candidate.issues)
+                issue = candidate.issues(end,:);
+                failureDetail = issue.Vehicle+" — "+issue.Activity+". "+issue.Reason;
+            else
+                failureDetail = "No complete shuttle and host recharge were scheduled. Charge required is undetermined.";
+            end
+                initialHostMinutes = 0;
+                firstAtlanteMinutes = 0;
+                if numel(hostCharges)==2
+                    initialHostMinutes = trial.rangoInitialHostChargeByVisit_min(job)*trial.rangoRechargeBeforeHandover;
+                end
+                if ~trial.rangoServiceByDeadline || numel(hostCharges)==2
+                    firstAtlanteMinutes = trial.kikiChargeByVisit_min(job,1);
+                end
+                rows{j} = {job,trial.kikiFollowupDelay_min(job),trial.rangoHostChargeByVisit_min(job),margin, ...
+                100*trial.rangoChargeTargetSoC,endSoC,targetPass,full,sunPass,accepted, ...
+                limitingVehicle,reserveEpoch,limitingActivity,unservedEnergy,missingCharge, ...
+                firstAtlanteMinutes,trial.kikiChargeByVisit_min(job,2),chargeTargetPass,failureDetail, ...
+                initialHostMinutes, ...
+                initialSoC,trial.rangoRechargeBeforeHandover && isfinite(initialSoC) && initialChargePass, ...
+                    deadlines(jobs==job),candidate.links.Start_s(charge)};
+                waveAccepted = waveAccepted && accepted;
+            end
+            accepted = waveAccepted && all(~cellfun(@isempty,rows));
+            if sizing<10 && ~isequaln(updated,trial)
+                trial = updated;
+                continue;
+            end
+            break;
+        end
+        if all(cellfun(@isempty,rows))
+            detail = "No complete joint shuttle schedule.";
+            if ~isempty(candidate.issues)
+                issue = candidate.issues(end,:);
+                detail = issue.Vehicle+" "+issue.Activity+". "+issue.Reason;
+            end
+            for j = 1:numel(jobs)
+                trials(end+1,:) = {jobs(j),delaysThisTrial(j),NaN,NaN, ...
+                    100*trial.rangoChargeTargetSoC,NaN,false,false,false,false, ...
+                    "",NaN,"",NaN,NaN,NaN,NaN,false,detail,NaN,NaN,false,NaN,NaN};
+            end
+        end
+        for row = rows
+            if isempty(row{1}), continue; end
+            values = row{1};
+            values{10} = accepted;
+            if ~accepted && strlength(values{19})==0
+                values{19} = "The other pair failed the joint schedule check.";
+            end
+            trials(end+1,:) = values;
+        end
+        if all(cellfun(@isempty,rows)), accepted = false; end
+        if accepted
+            plan = candidate;
+            settings = trial;
+            break;
+        end
+    end
+    if ~accepted
+        job = jobs(1);
+        epoch = max([0;plan.assemblySorties.BerthEnd_s]);
+        if isfinite(blockedEpoch), epoch = max(epoch,blockedEpoch); end
+        plan.issues(end+1,:) = {"Kiki "+settings.assemblyPair(1+mod(job-1,numel(settings.assemblyPair))), ...
+            "Next box and recharge shuttle",epoch, ...
+            sprintf('Visits %s have no verified joint departure schedule in the tested sunlight and EPS windows.',mat2str(jobs))};
+        break;
+    end
+end
+end
+
+function [order,deadlines] = orderRangoServices(plan,cfg,jobs,nominal,edges,sun,aspect,names,years)
+% Forecast when each Rango would reach nominal reserve without this service.
+% The contingency floor lets the counterfactual trace cross nominal reserve.
+deadlines = inf(size(jobs));
+for n = 1:numel(jobs)
+    sortie = plan.assemblySorties(plan.assemblySorties.Queue==jobs(n),:);
+    v = sortie.Pair+4;
+    links = plan.links;
+    service = find(links.Kind=="Charge" & links.Receiver==names(v) & ...
+        links.Start_s>=sortie.LoadStart_s & links.End_s<=sortie.BerthEnd_s,1,'last');
+    if isempty(service), continue; end
+    without = plan;
+    without.links(service,:) = [];
+    probe = cfg;
+    probe.rangoContingencyPair = sortie.Pair;
+    run = runEPS(probe,without,edges,sun,aspect,names,years);
+    threshold = nominal.Emin(v)+nominal.safeReserve_kWh(v);
+    prior = links.Kind=="Charge" & links.Receiver==names(v) & links.End_s<=links.Start_s(service);
+    from = max([0;links.End_s(prior)]);
+    hit = find(edges>=from & run.E(:,v)<threshold,1);
+    if ~isempty(hit)
+        deadlines(n) = edges(hit);
+    end
+end
+[~,rank] = sort(deadlines,'ascend');
+order = jobs(rank);
+end
+
+function [intervals,missed] = rangoChargeAudit(cfg,plan,nominal,edges,sun,aspect,names,years)
+intervals = table('Size',[0 7],'VariableTypes',{'string','double','double','double','double','double','logical'}, ...
+    'VariableNames',{'Vehicle','From_s','To_s','Minutes','StoredEnergyDrop_kWh','MinSoC_pct','NextRechargeScheduled'});
+missed = table('Size',[0 10],'VariableTypes', ...
+    {'string','double','double','double','double','double','double','logical','logical','logical'}, ...
+    'VariableNames',{'Vehicle','MissedStart_s','NextRecharge_s','MinSoC_pct','ReserveMargin_kWh', ...
+    'Unserved_kWh','AdditionalStoredEnergy_kWh','HasRecoveryCharge','Survives','Pass'});
+for pair = cfg.assemblyPair(:)'
+    v = pair+4;
+    charges = find(plan.links.Kind=="Charge" & plan.links.Receiver==names(v));
+    [~,rank] = sort(plan.links.Start_s(charges));
+    charges = charges(rank);
+    for j = 1:numel(charges)
+        previousEnd = plan.links.End_s(charges(j));
+        hasNext = j<numel(charges);
+        nextStart = edges(end);
+        if hasNext, nextStart = plan.links.Start_s(charges(j+1)); end
+        between = edges>=previousEnd & edges<=nextStart;
+        drop = nominal.E(edges==previousEnd,v)-min(nominal.E(between,v));
+        intervals(end+1,:) = {names(v),previousEnd,nextStart,(nextStart-previousEnd)/60, ...
+            drop,min(nominal.soc(between,v)),hasNext};
+        if j~=2
+            % Keep first deployment charge and skip the first subsequent service.
+            continue;
+        end
+        start = plan.links.Start_s(charges(j));
+        without = plan;
+        without.links(charges(j),:) = [];
+        probe = cfg;
+        probe.rangoContingencyPair = pair;
+        run = runEPS(probe,without,edges,sun,aspect,names,years);
+        recoveryEnd = nextStart;
+        if hasNext, recoveryEnd = plan.links.End_s(charges(j+1)); end
+        window = edges>=start & edges<=recoveryEnd;
+        samples = edges(1:end-1)>=start & edges(2:end)<=recoveryEnd;
+        margin = min(run.E(window,v))-run.Emin(v)-run.safeReserve_kWh(v);
+        unserved = sum(run.unserved(samples,v).*run.dt_h(samples));
+        deficit = NaN;
+        if hasNext, deficit = max(0,nominal.EOL(v)-run.E(edges==recoveryEnd,v)); end
+        survives = margin>=-1e-7 && unserved<1e-7;
+        pass = survives && hasNext && deficit<1e-7;
+        if ~hasNext, nextStart = NaN; end
+        missed(end+1,:) = {names(v),start,nextStart,min(run.soc(window,v)),margin,unserved,deficit,hasNext,survives,pass};
+    end
+end
+end
+function detail = describeRejectedDeparture(run,links,edges,cutoff,names,sortie,cfg, ...
+        charge,hostEnd,hostPass,kikiPass,sunPass)
+parts = strings(0,1);
+if ~sunPass
+    parts(end+1) = "A sunlight-required operation falls outside its allowed window.";
+end
+if ~hostPass
+    rango = sortie.Pair+4;
+    deficit = run.EOL(rango)*cfg.rangoChargeTargetSoC-run.E(hostEnd,rango);
+    parts(end+1) = sprintf('%s needs %.4f kWh more stored energy at the end of host recharge.', ...
+        names(rango),deficit);
+end
+kiki = sortie.Pair+2;
+dock = links.Kind=="Charge" & links.Sender=="Atlante" & links.Receiver==names(kiki) & ...
+    links.Start_s>=sortie.LoadStart_s;
+if cfg.kikiChargeAfterEveryRoundTrip
+    stops = sort(links.End_s(dock));
+    if isempty(stops) || (~cfg.rangoServiceByDeadline && numel(stops)~=2)
+        parts(end+1) = names(kiki)+" is missing a scheduled Atlante recharge.";
+    elseif ~kikiPass
+        [~,stopEdges] = ismember(stops,edges);
+        for j = 1:numel(stops)
+            deficit = run.EOL(kiki)-run.E(stopEdges(j),kiki);
+            if deficit>1e-7
+                parts(end+1) = sprintf('%s needs %.4f kWh more stored energy at Atlante charge %d.', ...
+                    names(kiki),deficit,j);
+            end
+        end
+    end
+end
+
+% Reconstruct requested energy with rated links available. This removes
+% dispatch clipping and isolates capacity from delivered-power shortfalls.
+diagnosticEnd = max([cutoff;links.End_s(charge);links.End_s(dock)]);
+samples = edges(2:end)<=diagnosticEnd;
+atlanteShortfall = run.Emin(2)+run.safeReserve_kWh(2)-min(run.E(edges<=diagnosticEnd,2));
+if atlanteShortfall>1e-7
+    parts(end+1) = sprintf('Atlante fell %.4f kWh below its battery reserve.',atlanteShortfall);
+end
+net = run.pv(samples,:)+run.requestedRx(samples,:)-run.own(samples,:)-run.requestedTx(samples,:);
+draw = (max(-net,0)/0.90-0.85*max(net,0)).*run.dt_h(samples);
+depleted = run.EOL-run.E(1,:);
+maxDepleted = depleted;
+for i = 1:size(draw,1)
+    depleted = max(0,depleted+draw(i,:));
+    maxDepleted = max(maxDepleted,depleted);
+end
+for v = 3:6
+    energyShortfall = maxDepleted(v)+run.safeReserve_kWh(v)-(run.EOL(v)-run.Emin(v));
+    if energyShortfall<=1e-7, continue; end
+    installedShortfall = energyShortfall/(run.DoD(v)*run.EOL(v)/run.installedCapacity_kWh(v));
+    parts(end+1) = sprintf(['%s needs %.4f kWh more usable battery energy (about %.3f kWh more installed) ' ...
+        'at these timings with requested link power available.'],names(v),energyShortfall,installedShortfall);
+end
+undelivered = sum(run.missingLink(samples,2:6).*run.dt_h(samples),'all');
+if undelivered>1e-7
+    parts(end+1) = sprintf('Charging sources left %.4f kWh undelivered on the requested links.',undelivered);
+end
+unserved = sum(run.unserved(samples,2:6).*run.dt_h(samples),'all');
+if unserved>1e-7
+    parts(end+1) = sprintf('Dispatch left %.4f kWh of vehicle load unserved.',unserved);
+end
+if isempty(parts)
+    parts = "The modeled reserve or power limit was exceeded. No standalone charge correction was identified.";
+end
+detail = strjoin(parts," ");
 end
 
 function paths = assemblyPaths(budget,indices)
@@ -199,7 +655,7 @@ for i = indices(:)'
 end
 end
 
-function [best,selected,settings,trials,planning] = sweepSchedules(budget,cfg,solar,mu,Re,best,planning)
+function [best,selected,settings,trials,planning] = sweepSchedules(budget,cfg,solar,mu,Re,planning)
 fprintf('Screening %d Monte Carlo draws for alternate RPO paths...\n',cfg.sunlightRpoTrials);
 [screen,diagnostic] = FABER_environment_rpo_candidates(budget,cfg,mu/1e9,Re/1000);
 planning.Candidates = diagnostic.Candidates;
@@ -210,11 +666,15 @@ if diagnostic.Candidates>0
     ids = [ids;alternates(:)];
 end
 delays = cfg.taxiDepartureSearch_min(:);
+searchKikiStart = ~isempty(cfg.kikiStartShiftSearch_min);
+if searchKikiStart, delays = cfg.kikiStartShiftSearch_min(:); end
 strategies = cfg.sweepHoldStrategies;
 n = numel(ids)*numel(delays)*size(strategies,1);
 fprintf('Scheduling %d combinations across %d hold strategies...\n',n,size(strategies,1));
 rows = nan(n,12);
 reason = strings(n,1);
+kikiStartShift_min = zeros(n,1);
+kikiCompletedLegs = zeros(n,1);
 selected = budget;
 settings = cfg;
 bestProgress = -inf;
@@ -235,22 +695,34 @@ for strategy = 1:size(strategies,1)
             trial = cfg;
             trial.rpoExtraHomingHolds = strategies(strategy,1);
             trial.assemblyExtraHolds = strategies(strategy,2);
-            trial.taxiInitialWait_s = delays(departure)*60;
+            if searchKikiStart
+                trial.kikiStartShift_min = delays(departure);
+            else
+                trial.taxiInitialWait_s = delays(departure)*60;
+            end
             p = FABER_environment_schedule(trialBudget,trial,solar,mu,Re,true);
             delivered = nnz(p.retrievalSummary.Status=="Delivered");
             installed = numel(p.completedModules);
             accepted = isempty(p.issues) && delivered==height(p.retrievalSummary) && ...
-                installed==numel(cfg.assemblyModuleIndices);
+                installed==numel(cfg.assemblyModuleIndices)*cfg.assemblyVisitsPerDelivery;
             e = p.events;
             taxiDV = sum(e.DeltaV_mps(e.Vehicle=="Taxi"));
             kikiDV = sum(e.DeltaV_mps(startsWith(e.Vehicle,"Kiki")));
             dv = taxiDV+kikiDV;
             finish = max([0;e.End_s])/60;
             row = row+1;
-            rows(row,:) = [strategy,candidate,ids(candidate),departure,delays(departure), ...
+            kikiStartShift_min(row) = trial.kikiStartShift_min;
+            kikiCompletedLegs(row) = nnz(startsWith(e.Vehicle,"Kiki ") & ...
+                endsWith(e.Activity," terminal arrival"));
+            rows(row,:) = [strategy,candidate,ids(candidate),departure,trial.taxiInitialWait_s/60, ...
                 delivered,installed,accepted,taxiDV,kikiDV,finish,height(p.holds)];
             if ~isempty(p.issues), reason(row) = p.issues.Activity(1)+": "+p.issues.Reason(1); end
             progress = 1e6*accepted+100*rpoProgress(p)+installed;
+            if searchKikiStart
+                % Break ties in favor of a shift that actually enabled flight.
+                arrivals = kikiCompletedLegs(row);
+                progress = progress+0.5*arrivals/(1+arrivals);
+            end
             if progress>bestProgress || (progress==bestProgress && ...
                     (dv<bestDV || (dv==bestDV && finish<bestEnd)))
                 best = p;
@@ -268,6 +740,8 @@ trials = array2table(rows,'VariableNames',{'Strategy','CandidateRank','Candidate
     'DepartureRank','DepartureDelay_min','Delivered','Installed','ScheduleAccepted', ...
     'TaxiDV_mps','KikiFleetDV_mps','Finish_min','HoldRecords'});
 trials.ScheduleAccepted = logical(trials.ScheduleAccepted);
+trials.KikiStartShift_min = kikiStartShift_min;
+trials.KikiCompletedLegs = kikiCompletedLegs;
 trials.TaxiExtraHomingHolds = strategies(trials.Strategy,1);
 trials.AssemblyExtraHolds = strategies(trials.Strategy,2);
 trials.FirstIssue = reason;
@@ -309,28 +783,47 @@ cfg = struct('epochUTC',datetime(2038,1,1,'TimeZone','UTC'), ...
     'clientHoldGeometry',struct(),'atlanteHoldGeometry',struct(),'assemblyHoldGeometry',struct(), ...
     'assemblyModuleIndices',1,'assemblyTimelineDetails',false,'preloadedModules',0,'modulesPerRetrieval',1, ...
     'retrievals',struct([]),'taxiDeparture_min',12,'taxiDryMass_kg',NaN, ...
-     'assemblyPair',[1 2],'captureRequiresSun',true,'captureActive_min',NaN, ...
-    'installationRequiresSun',false, ...
-    'retainRangoForRelocations',true,'rangoTransfer_min',16.67,'dockedPairSupport',true, ...
+    'assemblyPair',[1 2],'assemblyPairStagger_min',[],'independentKikiPorts',false, ...
+    'captureRequiresSun',true,'captureActive_min',NaN, ...
+    'installationRequiresSun',true, ...
+    'retainRangoForRelocations',true,'rangoStaysOnHost',false, ...
+    'rangoInstallationsPerVisit',1,'assemblyVisitsPerDelivery',1,'rangoHostCharge_min',55, ...
+    'chargeRangoAfterBatch',false,'rangoRechargeBeforeHandover',false, ...
+    'allowEarlyKikiTopup',true,'kikiChargeAfterEveryRoundTrip',false, ...
+    'rangoServiceByDeadline',false,'assemblyVisitOrder',[],'rangoContingencyPair',0, ...
+    'kikiDepartureSearch_min',[],'allowKikiAttachedWaits',true, ...
+    'kikiStartShift_min',0,'kikiStartShiftSearch_min',[], ...
+    'rangoChargePolicy',"full",'rangoStandbyAllowance_min',480, ...
+    'rangoTransfer_min',16.67,'dockedPairSupport',true, ...
     'taxiHandover_min',budget.cfg.handoverWait_min,'kikiLoad_min',budget.cfg.veicLoading_min, ...
-    'kikiHandover_min',5,'rangoAssembly_min',32.17,'assemblyBerth_min',5, ...
+    'kikiHandover_min',5,'rangoAssembly_min',30,'rangoWelding_min',9,'rangoCooldown_min',2, ...
+    'useBatteryN1',true,'assemblyBerth_min',5, ...
     'rangoChargeConnect_min',5,'chargeAsNeeded',true,'assemblyCharge_min',[], ...
-    'kikiCharge_min',budget.cfg.veicCharge_min, ...
-    'rangoCharge_min',98.427554978,'kikiPort_kW',3,'rangoPort_kW',1.5, ...
+    'kikiCharge_min',164.5, ...
+    'rangoCharge_min',90.3,'kikiPort_kW',3,'rangoPort_kW',1.5, ...
      'standbyAfter_min',0,'dutyCycleZoom_min',600,'cluster',"ISS",'initialSoC',ones(1,6), ...
     'includeRefueling',false,'taxiRefuel_min',NaN,'atlanteTanker_min',NaN, ...
     'kikiRefuel_min',256.15,'postFluidTopup_min',105,'safeReserve_min',15,'chargeTargetSoC',1, ...
-    'pvUsesAspect',false,'journeyFraction',0,'makePlots',true,'outputFolder',"");
+    'pvUsesAspect',false,'ignoreAtlanteReserveForPlots',false,'caseLabel',"", ...
+    'journeyFraction',0,'makePlots',true,'exportPNG',true,'outputFolder',"");
 % The PM4 reference charge window is used when Phase A has no Kiki charge input.
-if isnan(cfg.kikiCharge_min), cfg.kikiCharge_min = 104.417845902; end
 if isnan(cfg.kikiLoad_min), cfg.kikiLoad_min = 5; end
 for f = string(fieldnames(given))'
     assert(isfield(cfg,f),'Unknown environment setting %s.',f);
     cfg.(f) = given.(f);
 end
+validateattributes(cfg.kikiStartShift_min,{'numeric'},{'scalar','real','finite','nonnegative'});
+if ~isempty(cfg.kikiStartShiftSearch_min)
+    validateattributes(cfg.kikiStartShiftSearch_min,{'numeric'},{'vector','real','finite','nonnegative'});
+    assert(~isempty(cfg.sweepHoldStrategies),'Kiki start shift search requires a schedule sweep.');
+end
 cfg.epochUTC.TimeZone = 'UTC';
 assert(isscalar(cfg.epochUTC) && ~isnat(cfg.epochUTC) && year(cfg.epochUTC)>=2038,'Supply an epoch in 2038 or later.');
 cfg.cluster = upper(string(cfg.cluster));
+if cfg.cluster=="SSO"
+    if ~isfield(given,'kikiCharge_min'), cfg.kikiCharge_min = 167.4; end
+    if ~isfield(given,'rangoCharge_min'), cfg.rangoCharge_min = 91.2; end
+end
 if ~isempty(cfg.sweepHoldStrategies)
     validateattributes(cfg.sweepHoldStrategies,{'numeric'}, ...
         {'2d','ncols',2,'integer','nonnegative','finite'});
@@ -415,8 +908,81 @@ if ~isempty(cfg.retrievals)
         'Each retrieval needs a distinct module ID and epoch-zero phase angle.');
 end
 validateattributes(cfg.assemblyBerth_min,{'numeric'},{'scalar','finite','nonnegative'});
+if ~isempty(cfg.assemblyPairStagger_min)
+    if isstring(cfg.assemblyPairStagger_min) || ischar(cfg.assemblyPairStagger_min)
+        cfg.assemblyPairStagger_min = string(validatestring(cfg.assemblyPairStagger_min,{'chargePlusHalfRPO'}));
+    else
+        validateattributes(cfg.assemblyPairStagger_min,{'numeric'},{'scalar','finite','nonnegative'});
+    end
+end
 validateattributes(cfg.rangoChargeConnect_min,{'numeric'},{'scalar','finite','nonnegative'});
-cfg.assemblyCharge_min = zeros(numel(cfg.assemblyModuleIndices),2);
+validateattributes(cfg.rangoHostCharge_min,{'numeric'},{'scalar','finite','nonnegative'});
+if cfg.rangoStaysOnHost && cfg.chargeRangoAfterBatch && isempty(cfg.kikiDepartureSearch_min)
+    % Budget for filling an end-of-life Rango battery from the EPS floor.
+    inputsFolder = fullfile(fileparts(mfilename('fullpath')),'input');
+    hardware = readtable(fullfile(inputsFolder,'hardware.csv'),'TextType','string');
+    modes = readtable(fullfile(inputsFolder,"power_modes_"+cfg.cluster+".csv"),'TextType','string');
+    rango = startsWith(hardware.Vehicle,"Rango");
+    capacity = 0.80*hardware.Battery_kWh(rango);
+    if cfg.useBatteryN1, capacity = hardware.BatteryEOLN1_kWh(rango); end
+    standby = modes.Mean_W(modes.Vehicle=="Rango" & modes.Mode=="R5")/1000;
+    rate = 0.85*min(cfg.rangoPort_kW-standby,hardware.ChargeC_per_h(rango).*capacity);
+    assert(all(rate>0),'Kiki must supply more power than Rango draws during charging.');
+    cfg.rangoHostCharge_min = max(cfg.rangoHostCharge_min, ...
+        ceil(max(60*hardware.MaxDoD(rango).*capacity./rate)));
+end
+validateattributes(cfg.rangoInstallationsPerVisit,{'numeric'},{'scalar','integer','positive','finite'});
+validateattributes(cfg.rangoWelding_min,{'numeric'},{'scalar','finite','nonnegative'});
+validateattributes(cfg.rangoCooldown_min,{'numeric'},{'scalar','finite','nonnegative'});
+cfg.rangoChargePolicy = string(validatestring(cfg.rangoChargePolicy,{'full','nextBatch'}));
+validateattributes(cfg.rangoStandbyAllowance_min,{'numeric'},{'scalar','finite','nonnegative'});
+cfg.rangoChargeTargetSoC = 1;
+if cfg.rangoChargePolicy=="nextBatch"
+    assert(~isempty(cfg.kikiDepartureSearch_min), ...
+        'The next-batch charge policy requires a live Kiki departure search.');
+    inputsFolder = fullfile(fileparts(mfilename('fullpath')),'input');
+    hardware = readtable(fullfile(inputsFolder,'hardware.csv'),'TextType','string');
+    modes = readtable(fullfile(inputsFolder,"power_modes_"+cfg.cluster+".csv"),'TextType','string');
+    rango = startsWith(hardware.Vehicle,"Rango");
+    usableCapacity = 0.80*min(hardware.Battery_kWh(rango));
+    if cfg.useBatteryN1, usableCapacity = min(hardware.BatteryEOLN1_kWh(rango)); end
+    duration = [cfg.kikiHandover_min;cfg.rangoAssembly_min*cfg.rangoInstallationsPerVisit; ...
+        cfg.safeReserve_min;cfg.rangoStandbyAllowance_min;cfg.rangoWelding_min;cfg.rangoCooldown_min];
+    [~,modeRows] = ismember(["R2";"R4";"R6";"R7";"R4e";"R4c"],modes.Mode);
+    energy = sum(duration.*modes.Mean_W(modeRows))/(60*1000*0.90);
+    cfg.rangoChargeTargetSoC = 1-min(hardware.MaxDoD(rango))+energy/usableCapacity;
+    assert(cfg.rangoChargeTargetSoC<=1, ...
+        'The requested Rango work, standby, and reserve exceed a full charge.');
+end
+validateattributes(cfg.assemblyVisitsPerDelivery,{'numeric'},{'scalar','integer','positive','finite'});
+cfg.assemblyCharge_min = zeros(numel(cfg.assemblyModuleIndices)*cfg.assemblyVisitsPerDelivery,2);
+if ~isempty(cfg.kikiDepartureSearch_min)
+    validateattributes(cfg.kikiDepartureSearch_min,{'numeric'},{'vector','real','finite','nonnegative'});
+    assert(cfg.rangoStaysOnHost && cfg.chargeRangoAfterBatch, ...
+        'Live Kiki departure search requires the host-resident recharge sequence.');
+    cfg.kikiDepartureSearch_min = unique(cfg.kikiDepartureSearch_min);
+    if ~cfg.allowKikiAttachedWaits
+        cfg.kikiDepartureSearch_min = 0;
+    end
+end
+cfg.assemblyVisitLimit = inf;
+cfg.kikiFollowupDelay_min = zeros(size(cfg.assemblyCharge_min,1),1);
+cfg.kikiChargeByVisit_min = repmat(cfg.kikiCharge_min,size(cfg.assemblyCharge_min,1),2);
+cfg.rangoHostChargeByVisit_min = repmat(cfg.rangoHostCharge_min,size(cfg.assemblyCharge_min,1),1);
+cfg.rangoInitialHostChargeByVisit_min = cfg.rangoHostChargeByVisit_min;
+if cfg.rangoServiceByDeadline
+    assert(cfg.rangoRechargeBeforeHandover && cfg.independentKikiPorts && ...
+        ~isempty(cfg.assemblyPairStagger_min), ...
+        'Deadline scheduling requires independent Kiki ports, an initial pair stagger, and host recharge before handover.');
+end
+if cfg.rangoRechargeBeforeHandover
+    assert(cfg.rangoStaysOnHost && cfg.chargeRangoAfterBatch && ~isempty(cfg.kikiDepartureSearch_min), ...
+        'Recharge before handover requires the live host-service departure search.');
+    assert(cfg.rangoHostCharge_min>0,'Supply a positive initial host charge duration.');
+    folder = fullfile(fileparts(mfilename('fullpath')),'input');
+    modes = readtable(fullfile(folder,"power_modes_"+cfg.cluster+".csv"),'TextType','string');
+    cfg.rangoStandbyPower_kW = modes.Mean_W(modes.Vehicle=="Rango" & modes.Mode=="R7")/1000;
+end
 assert(all(ismember(cfg.assemblyPair,[1 2])) && ~isempty(cfg.assemblyPair),'Use assembly pair 1 or 2.');
 ids = cfg.assemblyModuleIndices;
 assert(all(isfinite(ids) & ids>=1 & ids==floor(ids) & ...
@@ -546,11 +1112,20 @@ b = readtable(fullfile(root,'input',"power_modes_"+cfg.cluster+".csv"),'TextType
 [found,order] = ismember(names,h.Vehicle);
 assert(all(found),'EPS hardware table is missing a vehicle.');
 h = h(order,:);
+if cfg.rangoContingencyPair>0
+    h.MaxDoD(cfg.rangoContingencyPair+4) = 0.80;
+end
+if cfg.ignoreAtlanteReserveForPlots
+    % Preview can draw down to zero stored energy. Power and balance limits
+    % still apply, so a depleted battery cannot supply either charger.
+    h.MaxDoD(names=="Atlante") = 1;
+end
 c = struct('names',names,'initialSoC',cfg.initialSoC,'solarFlux_W_m2',1361, ...
     'cellEfficiency_BOL',0.32,'packing',0.85,'solarEOL',0.80,'pmadEfficiency',0.90, ...
     'batteryEOL',0.80,'maxDoD',0.35,'batteryChargeEfficiency',0.85, ...
     'batteryDischargeEfficiency',0.90,'interfaceEfficiencyAK',0.90, ...
-    'interfaceEfficiencyKR',0.90,'maxActiveKikiPorts',2,'atlanteRelocationPVFraction',0);
+    'interfaceEfficiencyKR',0.90,'maxActiveKikiPorts',1+cfg.independentKikiPorts,'atlanteRelocationPVFraction',0, ...
+    'useBatteryN1',cfg.useBatteryN1,'pvUsesAspect',cfg.pvUsesAspect);
 if ~isempty(plan.issues), cfg.journeyFraction=0; end
 c.life = struct('years',years,'daysPerYear',365.25,'journeyFraction',cfg.journeyFraction, ...
     'highSoC',0.90,'binEdges_pct',[0 5 10 15 20 25 30 35 40 100], ...
@@ -568,7 +1143,7 @@ if cfg.pvUsesAspect
 end
 run = FABER_environment_eps(c,h,b,events,links,edges/60,fraction);
 kikiChargeLoad = b.Mean_W(b.Vehicle=="Kiki" & b.Mode=="K7")/1000;
-rangoChargeLoad = b.Mean_W(b.Vehicle=="Rango" & b.Mode=="R5")/1000;
+rangoChargeLoad = b.Mean_W(b.Vehicle=="Rango" & b.Mode=="R5c")/1000;
 rangoTransportLoad = b.Mean_W(b.Vehicle=="Rango" & b.Mode=="R8")/1000;
 run.assemblyChargeNet_kW = [cfg.kikiPort_kW-kikiChargeLoad- ...
     cfg.retainRangoForRelocations*rangoTransportLoad/c.interfaceEfficiencyKR, ...
@@ -583,17 +1158,33 @@ for v=1:numel(names)
     safeLoad = b.Mean_W(b.Vehicle==families(v) & b.Mode==safeModes(v))/1000;
     reserve(v) = safeLoad*cfg.safeReserve_min/60/c.batteryDischargeEfficiency;
 end
-reserveMargin = min(run.E,[],1)-run.Emin-reserve;
+if cfg.ignoreAtlanteReserveForPlots, reserve(names=="Atlante") = 0; end
+run.safeReserve_kWh = reserve;
+run.installedCapacity_kWh = h.Battery_kWh';
+reserveMargin = min(min(run.E(1:end-1,:),run.E(2:end,:))-run.floorEnergy,[],1)-reserve;
 summary = table(names',min(run.soc,[],1)',run.soc(end,:)',sum(run.pv.*run.dt_h,1)', ...
     served',unserved',missing',reserveMargin',(unserved<1e-7 & missing<1e-7 & reserveMargin>=-1e-7)', ...
     'VariableNames',{'Vehicle','MinSoC_pct','EndSoC_pct','SolarEnergy_kWh', ...
         'ServedEnergy_kWh','UnservedEnergy_kWh','MissingCharge_kWh','MinReserveMargin_kWh','Pass'});
 summary.EndTargetSoC_pct = repmat(100*cfg.chargeTargetSoC,numel(names),1);
 summary.EndTargetPass = summary.EndSoC_pct>=summary.EndTargetSoC_pct-1e-7;
+if nargout<3, return; end
 mid = (edges(1:end-1)+edges(2:end))/2;
 charge = links(links.Kind=="Charge",{'Sender','Receiver','Start_s','End_s','Received_kW'});
 charge.Requested_kWh = zeros(height(charge),1); charge.Delivered_kWh = charge.Requested_kWh;
 charge.StartSoC_pct = charge.Requested_kWh; charge.EndSoC_pct = charge.Requested_kWh;
+charge.TargetSoC_pct = repmat(100*cfg.chargeTargetSoC,height(charge),1);
+hostLink = cfg.chargeRangoAfterBatch & startsWith(charge.Sender,"Kiki") & ...
+    startsWith(charge.Receiver,"Rango");
+charge.TargetSoC_pct(hostLink) = 100*cfg.rangoChargeTargetSoC;
+if cfg.rangoRechargeBeforeHandover
+    for visit = 1:height(plan.assemblySorties)
+        sortie = plan.assemblySorties(visit,:);
+        firstHostCharge = find(hostLink & charge.Receiver=="Rango "+sortie.Pair & ...
+            charge.Start_s>=sortie.LoadStart_s & charge.End_s<=sortie.BerthEnd_s,1);
+        if ~isempty(firstHostCharge), charge.TargetSoC_pct(firstHostCharge) = 100; end
+    end
+end
 charge.TargetShortfall_kWh = charge.Requested_kWh;
 charge.BatteryEnergyGained_kWh = charge.Requested_kWh;
 charge.AdditionalChargeAtRatedPort_min = nan(height(charge),1);
@@ -607,7 +1198,7 @@ for i=1:height(charge)
     charge.StartSoC_pct(i) = run.soc(a,j);
     charge.EndSoC_pct(i) = run.soc(z,j);
     charge.BatteryEnergyGained_kWh(i) = run.E(z,j)-run.E(a,j);
-    charge.TargetShortfall_kWh(i) = max(0,cfg.chargeTargetSoC*run.EOL(j)-run.E(z,j));
+    charge.TargetShortfall_kWh(i) = max(0,charge.TargetSoC_pct(i)/100*run.EOL(j)-run.E(z,j));
     net = max(0,charge.Received_kW(i)-mean(run.own(keep,j)));
     rate = c.batteryChargeEfficiency*min(net,h.ChargeC_per_h(j)*run.EOL(j));
     if charge.TargetShortfall_kWh(i)==0
@@ -680,13 +1271,14 @@ fields = ["events","links","holds","openItems","lightingTrace","lightingSummary"
     "eclipseIntervals","toolboxEclipseIntervals","gmatEclipseIntervals","referenceEvents","referenceLightingTrace", ...
     "epsSummary","dutyCycle", ...
     "chargeSummary","batteryLifetime","batteryCycles","batteryHistogram", ...
-    "retrievalSummary","referenceRetrievalSummary","assemblySorties","assemblyHoldPoints"];
+    "retrievalSummary","referenceRetrievalSummary","assemblySorties","assemblyHoldPoints","kikiDepartureTrials", ...
+    "rangoRechargeIntervals","rangoMissedCharge"];
 for f=fields
     if width(out.(f))>0
         writetable(out.(f),fullfile(folder,"Environment_"+f+".csv"));
     end
 end
-if isempty(out.figures)
+if isempty(out.figures) || ~out.options.exportPNG
     return;
 end
 % Copy each tab into a hidden figure for a separate PNG export.

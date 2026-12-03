@@ -104,9 +104,14 @@ taxiEnd = t;
 delivered = retrievalSummary(retrievalSummary.Status=="Delivered",:);
 allDelivered = height(delivered)==height(retrievalSummary);
 
-% One Kiki/Rango pair works at a time. Every selected module receives its own
-% Phase A loaded and unloaded path and explicit service operations.
-indices = cfg.assemblyModuleIndices(:)';
+% Use the Phase A loaded and unloaded paths for each pair.
+indices = repelem(cfg.assemblyModuleIndices(:)',cfg.assemblyVisitsPerDelivery);
+allIndices = indices;
+indices = indices(1:min(numel(indices),cfg.assemblyVisitLimit));
+visitOrder = 1:numel(indices);
+if ~isempty(cfg.assemblyVisitOrder)
+    visitOrder = cfg.assemblyVisitOrder;
+end
 completed = zeros(0,1);
 assemblyHoldPoints = table(strings(0,1),strings(0,1),zeros(0,1),zeros(0,1), ...
     zeros(0,1),zeros(0,1),zeros(0,1),'VariableNames', ...
@@ -114,132 +119,294 @@ assemblyHoldPoints = table(strings(0,1),strings(0,1),zeros(0,1),zeros(0,1), ...
 safeStops = cell(0,1);
 assemblyHoldKOZ = max([30,cfg.assemblyHoldKeepOut_m, ...
     cfg.assemblyHoldKOZFactor*budget.RPO_MC.cfg.KOZ_m]);
-sorties = table('Size',[0 5],'VariableTypes',repmat("double",1,5), ...
-    'VariableNames',{'Queue','ModuleIndex','Pair','LoadStart_s','BerthEnd_s'});
+sorties = table('Size',[0 9],'VariableTypes',repmat("double",1,9), ...
+    'VariableNames',{'Queue','ModuleIndex','Pair','LoadStart_s','BerthEnd_s', ...
+    'FirstDeparture_s','MeanOneWayRPO_min','StaggerCharge_min','RequestedPairStagger_min'});
 assemblyTime = 0;
+deploymentAt = inf(2,1);
+hostWorkEnd = nan(2,1);
+atlanteChargeReservations = zeros(0,2);
+hostState = cell(2,1);
+hostRecord = cell(2,1);
+kikiBerthTime = zeros(2,1);
+pairReady = zeros(2,1);
+parallelPairs = ~isempty(cfg.assemblyPairStagger_min);
+previousDeparture = 0;
+previousMeanRPO_min = 0;
+previousFullCharge_min = 0;
 deliveries = cfg.preloadedModules+cumsum(delivered.CargoCount);
-for job=1:numel(indices)
+stagedBatch = nan(2,1);
+for job=visitOrder
     moduleIndex = indices(job);
-    pair = cfg.assemblyPair(1+mod(job-1,numel(cfg.assemblyPair)));
+    cargoBatch = ceil(job/cfg.assemblyVisitsPerDelivery);
+    pairOrder = 1+mod(job-1,numel(cfg.assemblyPair));
+    pair = cfg.assemblyPair(pairOrder);
+    rpoDurations = [];
+    stagger_min = 0;
+    if parallelPairs
+        assemblyTime = pairReady(pair);
+        if pairOrder>1 && (~cfg.rangoServiceByDeadline || job<=numel(cfg.assemblyPair))
+            stagger_min = cfg.assemblyPairStagger_min;
+            if isstring(stagger_min)
+                stagger_min = previousFullCharge_min+0.5*previousMeanRPO_min;
+            end
+            earliestLoad = previousDeparture+60*(stagger_min-cfg.kikiLoad_min);
+            assemblyTime = max(assemblyTime,earliestLoad);
+        end
+    end
     kiki = "Kiki "+pair; rango = "Rango "+pair;
     r = budget.assemblyRelocations.bestRecords{moduleIndex};
-    if job>cfg.preloadedModules
-        delivery = find(deliveries>=job,1);
+    if cargoBatch>cfg.preloadedModules
+        delivery = find(deliveries>=cargoBatch,1);
         if isempty(delivery)
             block(kiki,"Assembly relocation "+moduleIndex,max(assemblyTime,taxiEnd), ...
                 "Cargo has not been handed over.");
             break;
         end
         assemblyTime = max(assemblyTime,delivered.Handover_s(delivery));
+        if job<=numel(cfg.assemblyPair)
+            % Release the initial assembly campaign later, before loading.
+            assemblyTime = max(assemblyTime,delivered.Handover_s(delivery)+60*cfg.kikiStartShift_min);
+        end
     end
     if isempty(r)
         block(kiki,"Assembly relocation "+moduleIndex,assemblyTime,"Phase A found no feasible round trip.");
         break;
     end
+    resident = cfg.rangoStaysOnHost && isfinite(deploymentAt(pair));
+    if resident
+        % Later boxes use this pair's original host berth, where Rango waits.
+        r = hostRecord{pair};
+    end
     tag = "Assembly "+moduleIndex;
     home = @(q) fixedLVLH(atlante,q,[r.outbound.source_m(:);zeros(3,1)]);
     site = @(q) fixedLVLH(atlante,q,[r.outbound.target_m(:);zeros(3,1)]);
-    if cfg.chargeAsNeeded
-        [assemblyTime,ok] = prepareCharge(kiki,rango,tag,assemblyTime,home,cfg.assemblyCharge_min(job,:));
-        if ~ok, break; end
-    end
+    % The previous shuttle left this carrier batch at the host after charging.
+    usesStagedBox = cfg.rangoServiceByDeadline && resident && stagedBatch(pair)==cargoBatch;
     loadStart = assemblyTime;
-    [assemblyTime,ok] = operation(kiki,tag+" load cargo","K3",assemblyTime,cfg.kikiLoad_min*60,home,tag,false,true);
-    if ~ok, break; end
-    firstPath = numel(paths)+1;
-    [assemblyTime,ok,departure] = reservedRelocation(kiki,tag+" loaded","K4l",r.outbound,assemblyTime);
-    if ~ok
-        rememberAttachedStop(kiki,rango,assemblyTime,home,tag,"Atlante","R8");
-        break;
-    end
-    away{pair}(end+1,:) = [departure Inf];
-    if cfg.retainRangoForRelocations
-        carryRango(firstPath,rango,tag+" retained delivery");
-    end
-    if cfg.retainRangoForRelocations
-        [assemblyTime,ok] = rangoTransfer(kiki,rango,tag+" deploy Rango",assemblyTime,site,tag,"R8");
+    if ~usesStagedBox
+        if cfg.chargeAsNeeded
+            minutes = cfg.assemblyCharge_min(job,:);
+            chargeStart = assemblyTime;
+            if cfg.rangoStaysOnHost
+                minutes(2) = 0;
+                chargeStart = kikiBerthTime(pair);
+            end
+            [charged,ok] = prepareCharge(kiki,rango,tag,chargeStart,home,minutes);
+            assemblyTime = max(assemblyTime,charged);
+            if ~ok, break; end
+        end
+        loadStart = assemblyTime;
+        [assemblyTime,ok] = operation(kiki,tag+" load cargo","K3",assemblyTime,cfg.kikiLoad_min*60,home,tag,false,true);
+        if ~ok, break; end
+        firstPath = numel(paths)+1;
+        if parallelPairs
+            hostReady = max([0;hostWorkEnd(pair)],[],'omitnan');
+        else
+            hostReady = max([0;hostWorkEnd(isfinite(hostWorkEnd))]);
+        end
+        [assemblyTime,ok,departure] = reservedRelocation(kiki,tag+" loaded","K4l", ...
+            r.outbound,assemblyTime,hostReady);
+        if ~ok
+            rememberAttachedStop(kiki,rango,assemblyTime,home,tag,"Atlante","R8");
+            break;
+        end
+        previousDeparture = departure;
+        rpoDurations(end+1) = assemblyTime-departure;
+        away{pair}(end+1,:) = [departure Inf];
+        if (cfg.retainRangoForRelocations || cfg.rangoStaysOnHost) && ~resident
+            carryRango(firstPath,rango,tag+" retained delivery");
+            [assemblyTime,ok] = rangoTransfer(kiki,rango,tag+" deploy Rango",assemblyTime,site,tag,"R8");
+            if ~ok
+                rememberAttachedStop(kiki,rango,assemblyTime,site,tag,"assembly site","R8");
+                break;
+            end
+            if cfg.rangoStaysOnHost
+                deploymentAt(pair) = assemblyTime;
+                hostWorkEnd(pair) = assemblyTime;
+                hostRecord{pair} = r;
+                hostState{pair} = site;
+            end
+        end
+        if resident
+            append(rango,"Rango attached standby on host","R7",hostWorkEnd(pair),assemblyTime,false,site,tag,0);
+            if ~cfg.chargeRangoAfterBatch
+                assemblyTime = hostRecharge(kiki,rango,assemblyTime,site,tag);
+            end
+            hostWorkEnd(pair) = assemblyTime;
+        elseif ~cfg.chargeAsNeeded && ~cfg.rangoStaysOnHost
+            [assemblyTime,ok] = operation(kiki,tag+" charge Rango","K6",assemblyTime, ...
+                cfg.rangoCharge_min*60,site,tag,false,true);
+            if ~ok
+                rememberAttachedStop(kiki,rango,assemblyTime,site,tag,"assembly site","R7");
+                break;
+            end
+            if cfg.rangoCharge_min>0
+                chargeStart = assemblyTime-cfg.rangoCharge_min*60;
+                append(rango,tag+" receive charge","R5",chargeStart,assemblyTime,false,site,tag,0);
+                addLink(kiki,rango,chargeStart,assemblyTime,cfg.rangoPort_kW);
+            end
+        end
+        if cfg.rangoRechargeBeforeHandover
+            assemblyTime = hostRecharge(kiki,rango,assemblyTime,site,tag,cfg.rangoInitialHostChargeByVisit_min(job));
+            hostWorkEnd(pair) = assemblyTime;
+        end
+        handoverStart = assemblyTime;
+        [assemblyTime,ok] = operation(kiki,tag+" handover to Rango","K5",assemblyTime, ...
+            cfg.kikiHandover_min*60,site,tag,true,true);
+        if ~ok
+            rememberAttachedStop(kiki,rango,assemblyTime,site,tag,"assembly site","R7");
+            break;
+        end
+        if cfg.kikiHandover_min>0
+            serviceStart = assemblyTime-cfg.kikiHandover_min*60;
+            if serviceStart>handoverStart
+                append(rango,"Attached wait at assembly site before "+tag+" handover", ...
+                    "R7",handoverStart,serviceStart,false,site,tag,0);
+                if cfg.rangoRechargeBeforeHandover
+                    addLink(kiki,rango,handoverStart,serviceStart,cfg.rangoStandbyPower_kW,"Docked support");
+                end
+            end
+            append(rango,tag+" receive cargo","R2",assemblyTime-cfg.kikiHandover_min*60, ...
+                assemblyTime,true,site,tag,0);
+        elseif assemblyTime>handoverStart
+            error('Unexpected zero-duration handover delay.');
+        end
+        [workEnd,ok] = assembleBatch(rango,tag,assemblyTime,site);
+        if ~ok
+            rememberAttachedStop(kiki,rango,workEnd,site,tag,"assembly site","R7");
+            break;
+        end
+        if cfg.rangoStaysOnHost
+            hostWorkEnd(pair) = workEnd;
+        elseif cfg.retainRangoForRelocations
+            append(kiki,tag+" attached standby during installation","K11",assemblyTime,workEnd,false,site,tag,0);
+            [assemblyTime,ok] = rangoTransfer(kiki,rango,tag+" recover Rango",workEnd,site,tag,"R7");
+            if ~ok
+                rememberAttachedStop(kiki,rango,assemblyTime,site,tag,"assembly site","R7");
+                break;
+            end
+        end
+        % Without the retained pair assumption, Kiki can return during installation.
+        firstPath = numel(paths)+1;
+        [assemblyTime,ok,returnDeparture] = reservedRelocation(kiki,tag+" unloaded","K4e",r.returnTrip,assemblyTime);
         if ~ok
             rememberAttachedStop(kiki,rango,assemblyTime,site,tag,"assembly site","R8");
             break;
         end
+        if cfg.retainRangoForRelocations && ~cfg.rangoStaysOnHost
+            carryRango(firstPath,rango,tag+" retained return");
+        end
+        rpoDurations(end+1) = assemblyTime-returnDeparture;
+        if cfg.chargeAsNeeded
+            berthArrival = assemblyTime;
+            [assemblyTime,ok] = operation(kiki,tag+" connect at Atlante","K2",assemblyTime, ...
+                cfg.assemblyBerth_min*60,home,tag,false,true);
+            if ~ok
+                rememberAttachedStop(kiki,rango,berthArrival,home,tag,"Atlante","R8");
+                break;
+            end
+            if cfg.retainRangoForRelocations && ~cfg.rangoStaysOnHost && assemblyTime>berthArrival
+                append(rango,tag+" retained at Atlante berth","R8",berthArrival,assemblyTime,false,home,tag,0);
+            end
+        end
+        away{pair}(end,2) = assemblyTime;
+        kikiBerthTime(pair) = assemblyTime;
+    else
+        workEnd = hostWorkEnd(pair);
     end
-    if ~cfg.chargeAsNeeded
-        [assemblyTime,ok] = operation(kiki,tag+" charge Rango","K6",assemblyTime, ...
-            cfg.rangoCharge_min*60,site,tag,false,true);
+    if cfg.rangoStaysOnHost && cfg.chargeRangoAfterBatch
+        nextJob = job+numel(cfg.assemblyPair);
+        hasNextBox = nextJob<=numel(allIndices) && ceil(nextJob/cfg.assemblyVisitsPerDelivery)==cargoBatch;
+        deliverBox = ~cfg.rangoServiceByDeadline || hasNextBox;
+        follow = tag+" next box";
+        if ~deliverBox, follow = tag+" recharge shuttle"; end
+        if ~usesStagedBox && (cfg.allowEarlyKikiTopup || cfg.kikiChargeAfterEveryRoundTrip)
+            [assemblyTime,ok] = prepareCharge(kiki,rango,follow,assemblyTime,home, ...
+                [cfg.kikiChargeByVisit_min(job,1) 0]);
+            if ~ok, break; end
+        end
+        delay = cfg.kikiFollowupDelay_min(job)*60;
+        if delay>0
+            [assemblyTime,ok] = operation(kiki,"At Atlante awaiting shuttle window","KB", ...
+                assemblyTime,delay,home,tag,false,true);
+            if ~ok, break; end
+        end
+        outboundMode = "K4e";
+        outboundLabel = follow+" empty outbound";
+        if deliverBox
+            [assemblyTime,ok] = operation(kiki,follow+" load cargo","K3",assemblyTime, ...
+                cfg.kikiLoad_min*60,home,tag,false,true);
+            if ~ok, break; end
+            outboundMode = "K4l";
+            outboundLabel = follow+" loaded";
+        end
+        [assemblyTime,ok,departure] = reservedRelocation(kiki,outboundLabel,outboundMode, ...
+            r.outbound,assemblyTime,workEnd);
+        if ~ok
+            rememberAttachedStop(kiki,rango,assemblyTime,home,tag,"Atlante","R7");
+            break;
+        end
+        if usesStagedBox, previousDeparture = departure; end
+        rpoDurations(end+1) = assemblyTime-departure;
+        away{pair}(end+1,:) = [departure Inf];
+        append(rango,"Rango attached standby on host","R7",workEnd,assemblyTime,false,site,tag,0);
+        assemblyTime = hostRecharge(kiki,rango,assemblyTime,site,tag,cfg.rangoHostChargeByVisit_min(job));
+        hostWorkEnd(pair) = assemblyTime;
+        if deliverBox
+            [assemblyTime,ok] = operation(kiki,follow+" handover to Rango","K5",assemblyTime, ...
+                cfg.kikiHandover_min*60,site,tag,true,true);
+            if ~ok, break; end
+            receiveStart = assemblyTime-cfg.kikiHandover_min*60;
+            if receiveStart>hostWorkEnd(pair)
+                append(rango,"Attached wait before "+follow+" receive cargo","R7", ...
+                    hostWorkEnd(pair),receiveStart,false,site,tag,0);
+                if cfg.rangoRechargeBeforeHandover
+                    addLink(kiki,rango,hostWorkEnd(pair),receiveStart,cfg.rangoStandbyPower_kW,"Docked support");
+                end
+            end
+            append(rango,follow+" receive cargo","R2",receiveStart,assemblyTime,true,site,tag,0);
+            hostWorkEnd(pair) = assemblyTime;
+        end
+        if cfg.rangoServiceByDeadline && hasNextBox
+            [hostWorkEnd(pair),ok] = assembleBatch(rango,tag,assemblyTime,site);
+            if ~ok, break; end
+            stagedBatch(pair) = cargoBatch;
+        end
+        [assemblyTime,ok,returnDeparture] = reservedRelocation(kiki,follow+" unloaded","K4e",r.returnTrip,assemblyTime);
         if ~ok
             rememberAttachedStop(kiki,rango,assemblyTime,site,tag,"assembly site","R7");
             break;
         end
-        if cfg.rangoCharge_min>0
-            chargeStart = assemblyTime-cfg.rangoCharge_min*60;
-            append(rango,tag+" receive charge","R5",chargeStart,assemblyTime,false,site,tag,0);
-            addLink(kiki,rango,chargeStart,assemblyTime,cfg.rangoPort_kW);
-        end
-    end
-    handoverStart = assemblyTime;
-    [assemblyTime,ok] = operation(kiki,tag+" handover to Rango","K5",assemblyTime, ...
-        cfg.kikiHandover_min*60,site,tag,true,true);
-    if ~ok
-        rememberAttachedStop(kiki,rango,assemblyTime,site,tag,"assembly site","R7");
-        break;
-    end
-    if cfg.kikiHandover_min>0
-        serviceStart = assemblyTime-cfg.kikiHandover_min*60;
-        if serviceStart>handoverStart
-            append(rango,"Attached wait at assembly site before "+tag+" handover", ...
-                "R7",handoverStart,serviceStart,false,site,tag,0);
-        end
-        append(rango,tag+" receive cargo","R2",assemblyTime-cfg.kikiHandover_min*60, ...
-            assemblyTime,true,site,tag,0);
-    elseif assemblyTime>handoverStart
-        error('Unexpected zero-duration handover delay.');
-    end
-    [workEnd,ok] = operation(rango,tag+" installation","R4",assemblyTime, ...
-        cfg.rangoAssembly_min*60,site,tag,cfg.installationRequiresSun,true);
-    if ~ok
-        rememberAttachedStop(kiki,rango,assemblyTime,site,tag,"assembly site","R7");
-        break;
-    end
-    if cfg.retainRangoForRelocations
-        append(kiki,tag+" attached standby during installation","K11",assemblyTime,workEnd,false,site,tag,0);
-        [assemblyTime,ok] = rangoTransfer(kiki,rango,tag+" recover Rango",workEnd,site,tag,"R7");
-        if ~ok
-            rememberAttachedStop(kiki,rango,assemblyTime,site,tag,"assembly site","R7");
-            break;
-        end
-    end
-    % Without the retained pair assumption, Kiki can return during installation.
-    firstPath = numel(paths)+1;
-    [assemblyTime,ok] = reservedRelocation(kiki,tag+" unloaded","K4e",r.returnTrip,assemblyTime);
-    if ~ok
-        rememberAttachedStop(kiki,rango,assemblyTime,site,tag,"assembly site","R8");
-        break;
-    end
-    if cfg.retainRangoForRelocations
-        carryRango(firstPath,rango,tag+" retained return");
-    end
-    if cfg.chargeAsNeeded
-        arrival = assemblyTime;
-        [assemblyTime,ok] = operation(kiki,tag+" connect at Atlante","K2",assemblyTime, ...
+        rpoDurations(end+1) = assemblyTime-returnDeparture;
+        [assemblyTime,ok] = operation(kiki,follow+" connect at Atlante","K2",assemblyTime, ...
             cfg.assemblyBerth_min*60,home,tag,false,true);
-        if ~ok
-            rememberAttachedStop(kiki,rango,arrival,home,tag,"Atlante","R8");
-            break;
-        end
-        if cfg.retainRangoForRelocations && assemblyTime>arrival
-            append(rango,tag+" retained at Atlante berth","R8",arrival,assemblyTime,false,home,tag,0);
-        end
-    end
-    away{pair}(end,2) = assemblyTime;
-    sorties(end+1,:) = {job,moduleIndex,pair,loadStart,assemblyTime};
-    if ~cfg.chargeAsNeeded
-        chargeStart = assemblyTime;
-        [assemblyTime,ok] = operation(kiki,tag+" recharge at Atlante","K7",assemblyTime, ...
-            cfg.kikiCharge_min*60,home,tag,false,true);
         if ~ok, break; end
-        addLink("Atlante",kiki,chargeStart,assemblyTime,cfg.kikiPort_kW);
+        away{pair}(end,2) = assemblyTime;
+        kikiBerthTime(pair) = assemblyTime;
     end
-    assemblyTime = max(assemblyTime,workEnd);
+    previousMeanRPO_min = mean(rpoDurations)/60;
+    previousFullCharge_min = cfg.kikiCharge_min;
+    if cfg.kikiChargeAfterEveryRoundTrip
+        previousFullCharge_min = max(cfg.kikiChargeByVisit_min(job,:));
+    end
+    sorties(end+1,:) = {job,moduleIndex,pair,loadStart,assemblyTime, ...
+        previousDeparture,previousMeanRPO_min,previousFullCharge_min,stagger_min};
+    if cfg.chargeAsNeeded && (cfg.kikiChargeAfterEveryRoundTrip || ...
+            (cfg.rangoStaysOnHost && cfg.chargeRangoAfterBatch && ~cfg.allowEarlyKikiTopup))
+        [assemblyTime,ok] = prepareCharge(kiki,rango,tag,assemblyTime,home, ...
+            [cfg.kikiChargeByVisit_min(job,2) 0]);
+        if ~ok, break; end
+        kikiBerthTime(pair) = assemblyTime;
+    end
+    if ~cfg.chargeAsNeeded
+        [assemblyTime,ok] = prepareCharge(kiki,rango,tag,assemblyTime,home,[cfg.kikiCharge_min 0]);
+        if ~ok, break; end
+    end
+    if ~cfg.rangoStaysOnHost
+        assemblyTime = max(assemblyTime,workEnd);
+    end
+    pairReady(pair) = assemblyTime;
     completed(end+1,1) = moduleIndex; %#ok<AGROW>
 end
 stop = max([taxiEnd,assemblyTime,events.End_s']);
@@ -273,6 +440,12 @@ if cfg.includeRefueling
     end
 end
 stop = stop+cfg.standbyAfter_min*60;
+for pair = find(isfinite(deploymentAt))'
+    if stop>hostWorkEnd(pair)
+        append("Rango "+pair,"Rango attached standby on host","R7",hostWorkEnd(pair),stop, ...
+            false,hostState{pair},"Assembly host",0);
+    end
+end
 if stop==0
     % Retain one EPS interval when the first departure is blocked at epoch.
     stop = min(cfg.sampleStep_s,cfg.maxDays*86400);
@@ -291,7 +464,7 @@ for j=1:numel(safeStops)
     if stop>held.t
         label = "Attached wait at "+held.location+" after "+held.tag;
         append(held.kiki,label,"K11",held.t,stop,false,held.state,held.tag,0);
-        if cfg.retainRangoForRelocations
+        if cfg.retainRangoForRelocations && ~cfg.rangoStaysOnHost
             append(held.rango,label,held.rangoMode,held.t,stop,false,held.state,held.tag,0);
         end
     end
@@ -307,11 +480,32 @@ for v = unique(issues.Vehicle(startsWith(issues.Vehicle,"Kiki") | startsWith(iss
 end
 if cfg.dockedPairSupport, dockedPower(stop); end
 assert(stop<=cfg.maxDays*86400,'Study exceeds the configured solar ephemeris horizon.');
+taxiEvents = sortrows(events(events.Vehicle=="Taxi" & events.End_s>events.Start_s,:),'Start_s');
+assert(all(taxiEvents.Start_s(2:end)>=taxiEvents.End_s(1:end-1)-1e-6), ...
+    'FABER:TaxiEventOverlap','Taxi activities overlap in the schedule used for EPS dispatch.');
 plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, ...
     'issues',issues,'paths',{paths},'stop_s',stop,'atlante',atlante,'taxiPark',park, ...
     'taxiEnd_s',taxiEnd,'taxiDocked',taxiDocked,'taxiBerth',taxiBerth,'completedModules',completed,'assemblySorties',sorties,'assemblyHoldPoints',assemblyHoldPoints, ...
     'returnLambert',returnPlan,'recoveryDV_mps',recoveryDV,'assemblyHoldKOZ_m',assemblyHoldKOZ, ...
     'retrievalSummary',retrievalSummary,'retrievalArcs',{retrievalArcs});
+
+    function [workEnd,ok] = assembleBatch(rango,tag,start,site)
+        ok = true;
+        workEnd = start;
+        for piece = 1:cfg.rangoInstallationsPerVisit
+            [workEnd,ok] = operation(rango,tag+" installation "+piece,"R4",workEnd, ...
+                cfg.rangoAssembly_min*60,site,tag,cfg.installationRequiresSun,true);
+            if ~ok, break; end
+        end
+        if ok && cfg.rangoWelding_min>0
+            [workEnd,ok] = operation(rango,tag+" welding","R4e",workEnd, ...
+                cfg.rangoWelding_min*60,site,tag,cfg.installationRequiresSun,true);
+        end
+        if ok && cfg.rangoCooldown_min>0
+            [workEnd,ok] = operation(rango,tag+" weld cooldown","R4c",workEnd, ...
+                cfg.rangoCooldown_min*60,site,tag,false,true);
+        end
+    end
 
     function [finish,state,ok] = waitAtParking(time,dt)
         x0 = phase.taxiParkingDepartureState(:);
@@ -396,10 +590,10 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
         outMass = burnMass(mass_kg,burnCost(arc),phase.farFieldIsp_s);
         if ~massOK(outMass,0,"Outbound Lambert",time), return; end
 
-        arrival = arc.arrivalEpoch_s-origin;
+        outboundArrival_s = arc.arrivalEpoch_s-origin;
         retrievalSummary.Departure_s(activeTrip) = time;
-        append("Taxi","Outbound Lambert","T1",time,arrival,false,arcPath(arc),"Far field",burnCost(arc));
-        time = arrival;
+        append("Taxi","Outbound Lambert","T1",time,outboundArrival_s,false,arcPath(arc),"Far field",burnCost(arc));
+        time = outboundArrival_s;
         if isempty(record)
             block("Taxi","Client RPO",time,"Phase A has no complete selected RPO pair.");
             return;
@@ -411,6 +605,7 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
         before = recoveryDV;
         [time,ok,exponent] = approach("Taxi","Client","T2",client,chief,time,geometry);
         if ~ok, return; end
+        captureEntry_s = time;
         captured = rpoMass(outMass,client,record.massOutboundStart_kg,before)*exp(-exponent)+phase.payloadMass_kg;
         if ~massOK(captured,phase.payloadMass_kg,"Capture operations",time), return; end
 
@@ -428,9 +623,19 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
             if ~ok, return; end
         end
 
-        if enforce || retarget
-            client.elapsed_s = time-arrival-phase.captureWait_min*60;
-            [returnArc,why] = FABER_return_lambert(mu/1e9,Re/1000,phase,arc,client,captured);
+        epochTolerance_s = 1e-6;
+        nominalReturn = budget.returnLambert;
+        if enforce || retarget || (~isempty(nominalReturn) && ...
+                (abs(nominalReturn.departureEpoch_s-(origin+time))>epochTolerance_s || ...
+                 abs(nominalReturn.captureEpoch_s-(origin+captureEntry_s))>epochTolerance_s))
+            % Anchor the captured state to the achieved approach endpoint,
+            % then coast the combined stack through the scheduled service.
+            client.elapsed_s = captureEntry_s-outboundArrival_s;
+            returnCfg = phase;
+            if isfinite(phase.captureWait_min)
+                returnCfg.captureWait_min = (time-captureEntry_s)/60;
+            end
+            [returnArc,why] = FABER_return_lambert(mu/1e9,Re/1000,returnCfg,arc,client,captured);
         else
             returnArc = budget.returnLambert;
             why = "Phase A return transfer is open.";
@@ -444,6 +649,8 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
 
         start = returnArc.departureEpoch_s-origin;
         finish = returnArc.arrivalEpoch_s-origin;
+        assert(abs(start-time)<=epochTolerance_s && finish>start, ...
+            'FABER:TaxiReturnChronology','Taxi return arc must depart at the end of capture service and dwell.');
         append("Taxi","Return Lambert","T4",start,finish,false,arcPath(returnArc),"Far field",burnCost(returnArc));
         time = finish;
         host = record.ATLANTE;
@@ -497,9 +704,9 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
             dt = r.tofPhase(k)*60;
             if dt<=0, continue; end
             if enforce && k==1 && cfg.rpoExtraHomingHolds>0
-                [arrival,staged,exponent] = stagedHoming(veh,leg,mode,r,chief,finish,n,hazards,dt);
+                [stagedArrival,staged,exponent] = stagedHoming(veh,leg,mode,r,chief,finish,n,hazards,dt);
                 if staged
-                    finish = arrival;
+                    finish = stagedArrival;
                     continue;
                 end
             end
@@ -618,15 +825,18 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
         end
     end
 
-    function [finish,ok,departure] = reservedRelocation(veh,tag,mode,r,time)
+    function [finish,ok,departure] = reservedRelocation(veh,tag,mode,r,time,hostReady)
         % Reserve all three legs and any intermediate holds before leaving
         % the attached location. Discard the ledger of a failed preview.
         counts = [height(events),numel(paths),height(holds),height(issues),height(assemblyHoldPoints)];
         beforeDV = recoveryDV;
         departure = time;
+        if nargin<6, hostReady = 0; end
         offsets = 0;
-        if enforce
+        if enforce && cfg.allowKikiAttachedWaits
             offsets = 0:cfg.assemblyDepartureSearchStep_s:cfg.maxWait_s;
+        elseif ~enforce && hostReady>time
+            offsets = [0 hostReady-time];
         end
         n = sqrt(mu/(Re+1000*phase.h_target_km)^3);
         % Protect the Atlante center and both modeled attachment interfaces.
@@ -639,13 +849,17 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
         hazards.extraRadius_m = existingMargin+assemblyHoldKOZ;
         routes = {[]};
         failure = "";
+        best = [];
+        bestScore = [Inf Inf Inf];
         route = 1;
         while route<=numel(routes)
             stages = routes{route};
             transit = r.transferTOF_min*60;
             if ~isempty(stages), transit = sum([stages.duration]); end
             for delay = offsets
-                if time+delay+transit+(r.exitTOF_min+r.finalTOF_min)*60>cfg.maxDays*86400
+                feasible = false;
+                earliestFinish = time+delay+transit+(r.exitTOF_min+r.finalTOF_min)*60;
+                if earliestFinish>min(cfg.maxDays*86400,bestScore(1)+1e-6)
                     break;
                 end
                 if delay>0
@@ -657,8 +871,28 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
                 if ok
                     first = find(events.Activity==tag+" departure" & events.Vehicle==veh,1,'last');
                     departure = events.Start_s(first);
-                    if ~enforce || departure-time<=cfg.maxWait_s, return; end
-                    failure = "The departure lies beyond the configured wait limit.";
+                    terminalStart = finish-r.finalTOF_min*60;
+                    if terminalStart<hostReady-1e-6
+                        failure = "Host approach would start before Rango finishes assembly.";
+                    elseif ~enforce || departure-time<=cfg.maxWait_s
+                        if ~enforce, return; end
+                        feasible = true;
+                        score = [finish, sunlightWait(counts(2)+1), ...
+                            sum(events.DeltaV_mps(counts(1)+1:end))];
+                        if isequal(sortrows([score;bestScore],[1 2 3]),[score;bestScore])
+                            bestScore = score;
+                            best = struct('events',events(counts(1)+1:end,:), ...
+                                'paths',{paths(counts(2)+1:end)},'holds',holds(counts(3)+1:end,:), ...
+                                'points',assemblyHoldPoints(counts(5)+1:end,:), ...
+                                'recoveryDV',recoveryDV,'departure',departure);
+                        end
+                        % A continuous transfer starting immediately needs no hold.
+                        if route==1 && departure==time && finish<=earliestFinish+1e-6
+                            return;
+                        end
+                    else
+                        failure = "The departure lies beyond the configured wait limit.";
+                    end
                 end
                 if failure=="" && height(issues)>counts(4)
                     failure = issues.Activity(end)+" - "+issues.Reason(end);
@@ -669,15 +903,40 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
                 issues = issues(1:counts(4),:);
                 assemblyHoldPoints = assemblyHoldPoints(1:counts(5),:);
                 recoveryDV = beforeDV;
+                if feasible, break; end
             end
             if route==1 && enforce && cfg.assemblyExtraHolds>0
                 routes = [routes assemblyHoldingRoutes(r,n,hazards)];
             end
             route = route+1;
         end
+        if ~isempty(best)
+            events = [events;best.events];
+            paths = [paths;best.paths];
+            holds = [holds;best.holds];
+            assemblyHoldPoints = [assemblyHoldPoints;best.points];
+            recoveryDV = best.recoveryDV;
+            departure = best.departure;
+            finish = bestScore(1);
+            ok = true;
+            return;
+        end
         finish = time;
         ok = false;
         block(veh,tag,time,"Stayed attached. No safe relocation schedule within the search horizon. "+failure);
+    end
+
+    function secondsSunlit = sunlightWait(first)
+        secondsSunlit = 0;
+        for index = first:numel(paths)
+            path = paths{index};
+            if path.stop<=path.start || ~contains(path.label,"wait before"), continue; end
+            edges = linspace(path.start,path.stop,ceil((path.stop-path.start)/cfg.sampleStep_s)+1);
+            mid = (edges(1:end-1)+edges(2:end))/2;
+            fraction = FABER_environment_light(solar,mid,path.state(mid),cfg.aspectAxisLVLH,Re);
+            durations = diff(edges);
+            secondsSunlit = secondsSunlit+sum(durations(fraction>=cfg.sunRequiredFraction));
+        end
     end
 
     function [finish,ok] = relocation(veh,tag,mode,r,time,n,hazards,stages)
@@ -739,10 +998,14 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
         if b(2)<a(2), directions = -1; end
         scores = zeros(0,2);
         for count = 1:cfg.assemblyExtraHolds
-            for shift = [0,-40,40,-80,80,-120,120,-180,180]
-                stations = center+shift;
-                if count==2, stations = stations+directions*[-30 30]; end
-                gates = [zeros(1,count);stations;zeros(1,count)];
+            stationSets = center+[0;-40;40;-80;80;-120;120;-180;180];
+            if count==2, stationSets = stationSets+directions*[-30 30]; end
+            % Add asymmetric splits so the first subleg can use a short sun window.
+            fractions = [0.2;0.35;0.5;0.65;0.8];
+            if count==2, fractions = [0.2 0.5;0.2 0.8;0.35 0.65;0.5 0.8]; end
+            stationSets = unique([stationSets;a(2)+fractions*(b(2)-a(2))],'rows','stable');
+            for stations = stationSets'
+                gates = [zeros(1,count);stations';zeros(1,count)];
                 if FABER_path_clearance(gates,hazards)<=0, continue; end
                 points = [a,gates,b];
                 stages = struct('trace',{},'duration',{},'dv',{});
@@ -802,6 +1065,10 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
             return;
         end
         if start>time
+            if attached && startsWith(veh,"Kiki ") && ~cfg.allowKikiAttachedWaits
+                block(veh,label,time,"Departure requires an attached wait for sunlight.");
+                ok = false; return;
+            end
             if ~canWait
                 block(veh,label,time,"Sunlight unavailable at a fly-through gate. No hold is authorized.");
                 ok = false; return;
@@ -943,6 +1210,10 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
             ok = false; return;
         end
         if start>time
+            if startsWith(veh,"Kiki ") && ~cfg.allowKikiAttachedWaits
+                block(veh,label,time,"Operation requires an attached wait for sunlight.");
+                ok = false; return;
+            end
             append(veh,"Attached wait before "+label,holdMode(veh),time,start,false,x,leg,0);
         end
         finish = start+dt;
@@ -952,8 +1223,17 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
     function start = daylight(time,dt,x,offset,target)
         start = time;
         if ~enforce, return; end
-        for t0 = time+(0:cfg.searchStep_s:cfg.maxWait_s)
-            if t0+dt+cfg.sunGuard_s>cfg.maxDays*86400, break; end
+        candidates = time+(0:cfg.searchStep_s:cfg.maxWait_s);
+        candidates = candidates(candidates+dt+cfg.sunGuard_s<=cfg.maxDays*86400);
+        if ~isempty(candidates)
+            % Endpoints are included in the full check. Drop eclipsed chief
+            % endpoints in one pass before sampling each candidate path.
+            ends = candidates+offset(end);
+            startLight = FABER_environment_light(solar,candidates,target(candidates),cfg.aspectAxisLVLH,Re);
+            endLight = FABER_environment_light(solar,ends,target(ends),cfg.aspectAxisLVLH,Re);
+            candidates = candidates(startLight>=cfg.sunRequiredFraction & endLight>=cfg.sunRequiredFraction);
+        end
+        for t0 = candidates
             q = t0+offset;
             % Hold each LVLH endpoint fixed during the adjacent lighting guard.
             guardSamples = max(2,ceil(cfg.sunGuard_s/cfg.sampleStep_s)+1);
@@ -1011,9 +1291,30 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
         end
     end
 
+    function finish = hostRecharge(kiki,rango,time,site,tag,duration)
+        finish = time;
+        if nargin<6, duration = cfg.rangoHostCharge_min; end
+        if duration<=0, return; end
+        start = time+cfg.rangoChargeConnect_min*60;
+        finish = start+duration*60;
+        append(kiki,"Kiki connecting to Rango at host","K6c",time,start,false,site,tag,0);
+        append(kiki,"Kiki attached at host charging Rango","K6",start,finish,false,site,tag,0);
+        append(rango,"Rango charge connection at host","R5",time,start,false,site,tag,0);
+        append(rango,"Rango charging from Kiki at host","R5c",start,finish,false,site,tag,0);
+        addLink(kiki,rango,start,finish,cfg.rangoPort_kW);
+    end
+
     function [finish,ok] = prepareCharge(kiki,rango,tag,time,home,minutes)
         finish = time;
         ok = true;
+        if any(minutes>0) && ~cfg.independentKikiPorts
+            duration = 60*sum(minutes)+60*cfg.rangoChargeConnect_min*(minutes(2)>0);
+            available = chargerWindow(finish,duration);
+            if available>finish
+                append(kiki,tag+" wait for Atlante charger","KB",finish,available,false,home,tag,0);
+                finish = available;
+            end
+        end
         if minutes(2)>0
             [finish,ok] = operation(kiki,tag+" connect Rango charge link","K6c",finish, ...
                 cfg.rangoChargeConnect_min*60,home,tag,false,true);
@@ -1025,6 +1326,7 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
             append(rango,tag+" receive charge","R5",a,finish,false,home,tag,0);
             addLink(kiki,rango,a,finish,cfg.rangoPort_kW);
             addLink("Atlante",kiki,a,finish,cfg.kikiPort_kW);
+            atlanteChargeReservations(end+1,:) = [a finish];
         end
         if minutes(1)>0
             a = finish;
@@ -1032,6 +1334,15 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
                 minutes(1)*60,home,tag,false,true);
             if ~ok, return; end
             addLink("Atlante",kiki,a,finish,cfg.kikiPort_kW);
+            atlanteChargeReservations(end+1,:) = [a finish];
+        end
+    end
+
+    function start = chargerWindow(start,duration)
+        % A pair may fit into a gap before another pair's later charge.
+        for interval = sortrows(atlanteChargeReservations,1)'
+            if start+duration<=interval(1), break; end
+            start = max(start,interval(2));
         end
     end
 
@@ -1053,16 +1364,22 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
     end
 
     function finish = postFluidTopup(start,dock)
-        finish = start+cfg.postFluidTopup_min*60;
-        if finish==start, return; end
+        finish = start;
+        if cfg.postFluidTopup_min==0, return; end
+        if ~cfg.independentKikiPorts
+            start = chargerWindow(start,2*cfg.postFluidTopup_min*60);
+        end
         for pair=1:2
             kiki = "Kiki "+pair; rango = "Rango "+pair;
+            finish = start+cfg.postFluidTopup_min*60;
             append(kiki,"Post-refuel top-up","K7",start,finish,false,dock,"Service",0);
             addLink("Atlante",kiki,start,finish,cfg.kikiPort_kW);
+            atlanteChargeReservations(end+1,:) = [start finish];
             if cfg.retainRangoForRelocations
                 append(rango,"Retained top-up","R5",start,finish,false,dock,"Service",0);
                 addLink(kiki,rango,start,finish,cfg.rangoPort_kW);
             end
+            if ~cfg.independentKikiPorts, start = finish; end
         end
     end
 
@@ -1092,7 +1409,7 @@ plan = struct('events',sortrows(events,'Start_s'),'links',links,'holds',holds, .
                 end
                 receiving = scheduledLinks.Start_s<=m & scheduledLinks.End_s>m;
                 rangoPower = 0;
-                if cfg.retainRangoForRelocations && ...
+                if (cfg.retainRangoForRelocations || cfg.rangoStaysOnHost) && m<deploymentAt(pair) && ...
                         ~any(receiving & scheduledLinks.Receiver==rango)
                     q = e.Mode(active & e.Vehicle==rango);
                     if isempty(q), q="R8"; end

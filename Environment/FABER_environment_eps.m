@@ -6,7 +6,12 @@ keys = c.names;
 solarYield = c.solarFlux_W_m2*c.cellEfficiency_BOL*c.packing* ...
     c.solarEOL*c.pmadEfficiency/1000;
 EOL = h.Battery_kWh'*c.batteryEOL;
-Emin = EOL*(1-c.maxDoD);
+if isfield(c,'useBatteryN1') && c.useBatteryN1
+    EOL = h.BatteryEOLN1_kWh';
+end
+DoD = repmat(c.maxDoD,1,V);
+if ismember("MaxDoD",string(h.Properties.VariableNames)), DoD = h.MaxDoD'; end
+Emin = EOL.*(1-DoD);
 energy = zeros(N+1,V); energy(1,:)=EOL.*c.initialSoC;
 
 own = zeros(N,V); peak=own; pv=own; pvBOL=own; rx=own; tx=own;
@@ -35,6 +40,24 @@ for v=1:V
         h.PV_Credited(v)*sunFraction(:,v).*pvAvailability(c,v,mode(:,v));
     pvBOL(:,v)=pv(:,v)/c.solarEOL;
 end
+floorEnergy = repmat(Emin,N,1);
+if isfield(c,'useBatteryN1')
+    floorEnergy(mode(:,1)=="T9",1) = 0.40*EOL(1);
+    % The PM4 values give hot end-of-life power at the array bus.
+    solarYield = 0.2499;
+    taxiPointing = repmat(h.PointingFactor(1),N,1);
+    taxiPointing(ismember(mode(:,1),["T2","T3","T5","T6","T9b"])) = 0.70;
+    taxiPointing(mode(:,1)=="T9") = 0.25;
+    bodyPointing = repmat(0.30,N,1);
+    bodyPointing(mode(:,1)=="T9") = 0.25;
+    pv(:,1) = solarYield*((h.PV_m2(1)-1.95)*taxiPointing+1.95*bodyPointing) ...
+        .*h.ShadowFactor(1).*sunFraction(:,1);
+    pv(mode(:,1)=="TC",1) = 0;
+    pv(:,2) = solarYield*h.PV_m2(2)*h.PointingFactor(2)*h.ShadowFactor(2) ...
+        *sunFraction(:,2).*pvAvailability(c,2,mode(:,2));
+    pvBOL(:,1:2) = pv(:,1:2)/c.solarEOL;
+end
+highPower = false(N,2);
 for j=1:height(l)
     src=find(keys==l.Sender(j),1); dst=find(keys==l.Receiver(j),1);
     assert((src==2 && any(dst==[3,4])) || (any(src==[3,4]) && dst==src+2),'Invalid link.');
@@ -42,12 +65,13 @@ for j=1:height(l)
     eta=c.interfaceEfficiencyKR; if src==2, eta=c.interfaceEfficiencyAK; end
     requestedRx(active,dst)=requestedRx(active,dst)+l.Received_kW(j);
     requestedTx(active,src)=requestedTx(active,src)+l.Received_kW(j)/eta;
+    if src==2 && l.Kind(j)=="Charge", highPower(active,dst-2)=true; end
 end
-assert(all(sum(requestedRx(:,3:4)>0,2)<=c.maxActiveKikiPorts),'Too many active Kiki charging ports.');
+assert(all(sum(highPower,2)<=c.maxActiveKikiPorts),'Too many active Kiki charging ports.');
 for k=1:N
     d=dt(k); wants=requestedRx(k,3:4); needs=requestedRx(k,5:6);
     % Atlante feeds both Kikis, sharing constrained power proportionally.
-    available = supplyLimit(c,h,energy(k,2),Emin(2),EOL(2),2,d,pv(k,2),0);
+    available = supplyLimit(c,h,energy(k,2),floorEnergy(k,2),EOL(2),2,d,pv(k,2),0);
     sendWanted = sum(wants)/c.interfaceEfficiencyAK;
     sentAvailable = max(0,available-own(k,2));
     frac = 1;
@@ -60,7 +84,7 @@ for k=1:N
     % Each Kiki can also feed its own Rango. Own load always has priority.
     for pair=1:2
         id=pair+2;
-        available = supplyLimit(c,h,energy(k,id),Emin(id),EOL(id),id,d,...
+        available = supplyLimit(c,h,energy(k,id),floorEnergy(k,id),EOL(id),id,d,...
             pv(k,id),rx(k,id));
         sendAvail = max(0,available-own(k,id));
         rx(k,4+pair)=min(needs(pair),sendAvail*c.interfaceEfficiencyKR);
@@ -71,7 +95,7 @@ for k=1:N
     for v=1:V
         net = pv(k,v)+rx(k,v)-own(k,v)-tx(k,v);
         if net<0
-            maxOut=maxDischarge(c,h,EOL(v),Emin(v),energy(k,v),v,d);
+            maxOut=maxDischarge(c,h,EOL(v),floorEnergy(k,v),energy(k,v),v,d);
             batOut(k,v)=min(-net,maxOut);
             unserved(k,v) = max(0,-net-batOut(k,v));
         else
@@ -83,7 +107,7 @@ for k=1:N
         served(k,v)=own(k,v)-unserved(k,v);
         energy(k+1,v)=energy(k,v)+d*(c.batteryChargeEfficiency*batIn(k,v) ...
             -batOut(k,v)/c.batteryDischargeEfficiency);
-        energy(k+1,v)=max(Emin(v),min(EOL(v),energy(k+1,v)));
+        energy(k+1,v)=min(EOL(v),energy(k+1,v));
         balanceError(k,v)=pv(k,v)+rx(k,v)+batOut(k,v)- ...
             served(k,v)-tx(k,v)-batIn(k,v)-curtailed(k,v);
     end
@@ -96,7 +120,7 @@ fleetError=sum((sum(pv-served-curtailed-battLoss,2)-linkLoss).*dt) ...
 assert(abs(fleetError)<1e-7,'Fleet energy ledger does not close.');
 assert(max(abs(balanceError),[],'all')<1e-7,'Power ledger does not close.');
 run = struct('t',t,'dt_h',dt,'mode',mode,'sun',inSun,'E',energy,...
-    'soc',soc,'EOL',EOL,'Emin',Emin,'own',own,'peak',peak, ...
+    'soc',soc,'EOL',EOL,'Emin',Emin,'floorEnergy',floorEnergy,'DoD',DoD,'own',own,'peak',peak, ...
     'pv',pv,'pvBOL',pvBOL,...
     'rx',rx,'tx',tx,'requestedRx',requestedRx,'requestedTx',requestedTx,...
     'served',served,'unserved',unserved,'missingLink',missingLink,...

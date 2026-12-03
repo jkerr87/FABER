@@ -5,18 +5,62 @@ window = figure('Name','FABER Environment','NumberTitle','off', ...
 theme(window,'light');
 group = uitabgroup(window,'Units','normalized','Position',[0 0 1 1]);
 if nargin==1
+    window.Name = "FABER Environment - "+out.season;
     names = ["Taxi","Atlante","Kiki 1","Kiki 2","Rango 1","Rango 2"];
-    edges = unique([0;out.events.Start_s;out.events.End_s])/60;
+    issues = out.openItems;
+    edges = unique([0;out.events.Start_s;out.events.End_s;issues.Epoch_s])/60;
+    plottedDeliveries = min(out.taxiDeliveriesToPlot,numel(out.handover_min));
+    missionEnd = edges(end);
+    if plottedDeliveries>0
+        assemblyEnd = max([0;out.roundTrips.BerthEnd_min;out.charging.RechargeEnd_min;issues.Epoch_s/60]);
+        missionEnd = max(assemblyEnd,out.handover_min(plottedDeliveries));
+    end
     out.eps.t = edges;
     out.eps.mode = zeros(numel(edges)-1,numel(names));
-    issues = table('Size',[0 2],'VariableTypes',{'string','double'}, ...
-        'VariableNames',{'Vehicle','Epoch_s'});
     [categories,keys,colors] = timelineCategories(out,names);
     ops = tabAxes(group,"Mission duty cycle","Environment_EPS_Duty_Cycle");
-    timelinePlot(ops,edges,categories,keys,colors,names,issues,[0 edges(end)]);
-    for delivery = 1:numel(out.handover_min)
+    timelinePlot(ops,edges,categories,keys,colors,names,issues,[0 missionEnd]);
+    for delivery = find(out.handover_min<=missionEnd)'
         xline(ops,out.handover_min(delivery)/60,':', ...
             "Delivery "+delivery,'HandleVisibility','off');
+    end
+    firstPair = find(out.roundTrips.Module==1 & out.roundTrips.Pair==1,1);
+    taxi = out.events(out.events.Vehicle=="Taxi" & out.events.Retrieval==1,:);
+    if ~isempty(firstPair) && ~isempty(taxi)
+        trip = out.roundTrips(firstPair,:);
+        finish = max(trip.BerthEnd_min,trip.InstallationEnd_min);
+        moduleTimeline(group,edges,categories,keys,colors,names,issues, ...
+            taxi,finish,out.handover_min(1));
+    end
+    for pairId = 1:2
+        firstVisit = find(out.roundTrips.Module==1 & out.roundTrips.Pair==pairId,1);
+        if isempty(firstVisit), continue; end
+        trip = out.roundTrips(firstVisit,:);
+        rango = "Rango "+pairId;
+        charge = out.charging(out.charging.Receiver==rango & ...
+            out.charging.Location=="Host structure" & ...
+            out.charging.ChargeStart_min>=trip.InstallationEnd_min,:);
+        if ~isempty(charge)
+            [~,i] = min(charge.ChargeStart_min);
+            q = charge(i,:);
+            tag = "Environment_Rango_First_Batch_Charge";
+            if pairId==2, tag = tag+"_2"; end
+            ax = tabAxes(group,rango+" | First batch and recharge",tag);
+            pair = ismember(names,["Kiki "+pairId,rango]);
+            timelinePlot(ax,edges,categories(:,pair),keys,colors,names(pair),issues, ...
+                [trip.InstallationStart_min,q.RechargeEnd_min]);
+            xline(ax,trip.InstallationEnd_min/60,':','Rango ready','HandleVisibility','off');
+            xline(ax,q.ChargeStart_min/60,':','Host recharge starts','HandleVisibility','off');
+            work = out.events.Start_s(out.events.Vehicle==rango & out.events.Mode=="R4" & ...
+                out.events.Start_s/60>=trip.InstallationStart_min-1e-8 & ...
+                out.events.Start_s/60<trip.InstallationEnd_min-1e-8);
+            for i = 1:numel(work)
+                xline(ax,work(i)/3600,':',"Installation "+i,'HandleVisibility','off');
+            end
+            subtitle(ax,sprintf('%.2f min assembly | %.1f min host recharge', ...
+                trip.InstallationEnd_min-trip.InstallationStart_min, ...
+                q.RechargeEnd_min-q.ChargeStart_min));
+        end
     end
     for module = unique(out.roundTrips.Module)'
         trips = out.roundTrips(out.roundTrips.Module==module,:);
@@ -26,9 +70,35 @@ if nargin==1
         rows = find(out.roundTrips.Module==module);
         finish = max([trips.BerthEnd_min(shown);trips.InstallationEnd_min(shown); ...
             out.charging.RechargeEnd_min(ismember(out.charging.TripIndex,rows))]);
-        timelinePlot(ax,edges,categories,keys,colors,names,issues,[trips.Start_min(1),finish]);
-        subtitle(ax,sprintf('%d trips | %.2f min installation per trip', ...
-            shown,trips.InstallationEnd_min(1)-trips.InstallationStart_min(1)));
+        first = trips.Start_min(1);
+        extended = module==1 && plottedDeliveries>0;
+        if extended && ~isempty(taxi)
+            first = min(taxi.Start_s)/60;
+            finish = missionEnd;
+        end
+        timelinePlot(ax,edges,categories,keys,colors,names,issues,[first,finish]);
+        if extended
+            for delivery = 1:plottedDeliveries
+                xline(ax,out.handover_min(delivery)/60,':',"Delivery "+delivery, ...
+                    'HandleVisibility','off');
+            end
+        end
+        for i = 1:height(trips)
+            work = tripInstallations(out.events,trips(i,:));
+            if ~isempty(work)
+                work = sortrows(work,'Start_s');
+                labelInstallationBlocks(ax,work,string((1:height(work))'));
+            end
+        end
+        complete = shown;
+        note = "";
+        if out.partialVisit && out.roundTrips.Module(end)==module
+            complete = shown-1;
+            note = " | Next shuttle awaits EPS clearance";
+        end
+        subtitle(ax,sprintf('%d of %d visits complete | %.2f min assembly per visit%s', ...
+            complete,out.requestedVisitsPerModule, ...
+            trips.InstallationEnd_min(1)-trips.InstallationStart_min(1),note));
         host = out.charging(ismember(out.charging.TripIndex,rows) & ...
             out.charging.Location=="Host structure",:);
         if ~isempty(host)
@@ -41,7 +111,10 @@ if nargin==1
             subtitle(chargeAx,q.Sender+" supplies "+q.Receiver+" at the host");
         end
     end
-    subtitle(ops,out.season+" activity durations replayed for each round trip");
+    headline = out.season+" activity durations replayed for each round trip";
+    if out.assumeCargoAvailable, headline = headline+" | Follow-up cargo assumed available"; end
+    if ~isempty(issues), headline = headline+" | "+issues.Reason(1); end
+    subtitle(ops,headline);
     tabs = [ops.Parent;group.Children(group.Children~=ops.Parent)];
     group.SelectedTab = ops.Parent;
     window.Visible = get(groot,'DefaultFigureVisible');
@@ -49,6 +122,7 @@ if nargin==1
 end
 
 cfg = out.options;
+if strlength(cfg.caseLabel)>0, window.Name = "FABER Environment - "+cfg.caseLabel; end
 trajectoryTabs(group,reference,reference,out,solar,cfg,Re,"Reference");
 trajectoryTabs(group,plan,reference,out,solar,cfg,Re,"Scheduled");
 trajectoryTimeTabs(group,plan,solar,cfg,Re);
@@ -138,25 +212,124 @@ if ~isempty(cfg.assemblyModuleIndices)
     end
 end
 if cfg.assemblyTimelineDetails
-    for j = 1:height(out.assemblySorties)
-        sortie = out.assemblySorties(j,:);
-        name = "Assembly "+sortie.ModuleIndex;
-        ax = tabAxes(group,name+" duty cycle","Environment_Assembly_Duty_Cycle_"+sortie.ModuleIndex);
-        vehicles = [1,sortie.Pair+2,sortie.Pair+4];
-        viewMinutes = [max(0,sortie.LoadStart_s/60-10), ...
-            min(edges(end),sortie.BerthEnd_s/60+10)];
+    vehicles = [1 3 4 5 6];
+    season = "";
+    if month(cfg.epochUTC)==2, season = " - Winter"; end
+    if month(cfg.epochUTC)==6, season = " - Summer"; end
+    if strlength(cfg.caseLabel)>0, season = " - "+cfg.caseLabel; end
+    modules = unique(cfg.assemblyModuleIndices(:),'stable')';
+    for module = modules
+        visits = out.assemblySorties(out.assemblySorties.ModuleIndex==module,:);
+        name = "Assembly "+module;
+        install = startsWith(out.events.Activity,name+" installation ") & out.events.Mode=="R4";
+        activities = startsWith(out.events.Activity,name+" ") & ...
+            ismember(out.events.Vehicle,names(vehicles(2:end)));
+        assemblyIssues = out.openItems(startsWith(out.openItems.Activity,name+" ") | ...
+            out.openItems.Activity=="Assembly relocation "+module,:);
+        starts = [visits.LoadStart_s;out.events.Start_s(activities);assemblyIssues.Epoch_s];
+        stops = [visits.BerthEnd_s;out.events.End_s(activities);assemblyIssues.Epoch_s];
+        if isempty(starts) && module~=modules(1), continue; end
+        ax = tabAxes(group,"Module "+module+" duty cycle","Environment_Assembly_Duty_Cycle_"+module);
+        title(ax,"Module "+module+" duty cycle"+season);
+        if isempty(starts)
+            viewMinutes = [0 edges(end)];
+        else
+            first = min(starts);
+            nextHandover = out.retrievalSummary.Handover_s(out.retrievalSummary.Handover_s>first);
+            if ~isempty(nextHandover)
+                stops(end+1) = min(nextHandover);
+            else
+                % Include Taxi's next attempted retrieval even if it stops before handover.
+                delivered = find(out.retrievalSummary.Handover_s<=first,1,'last');
+                if ~isempty(delivered) && delivered<height(out.retrievalSummary)
+                    next = out.retrievalSummary.Retrieval(delivered+1);
+                    taxi = out.events.Vehicle=="Taxi" & out.events.Retrieval==next;
+                    stops = [stops;out.events.End_s(taxi)];
+                end
+            end
+            viewMinutes = [max(0,first/60-10), min(edges(end),max(stops)/60+10)];
+        end
         timelinePlot(ax,edges,categories(:,vehicles),keys,colors,names(vehicles), ...
             out.openItems,viewMinutes);
-        gates = out.assemblyHoldPoints(startsWith(out.assemblyHoldPoints.Relocation,name+" "),:);
-        for k = 1:height(gates)
-            label = "Outbound hold";
-            if endsWith(gates.Relocation(k),"unloaded"), label = "Return hold"; end
-            xline(ax,gates.Arrival_s(k)/3600,':',label,'HandleVisibility','off');
+        work = out.events(install,:);
+        labelInstallationBlocks(ax,work,extractAfter(work.Activity,name+" installation "));
+        if isempty(work)
+            note = "No assembly reached";
+            if ~isempty(assemblyIssues), note = assemblyIssues.Reason(1); end
+        else
+            minutes = cfg.rangoAssembly_min*cfg.rangoInstallationsPerVisit;
+            note = sprintf('%d of %d pieces assembled | %.2f min assembly per batch', ...
+                height(work),cfg.assemblyVisitsPerDelivery*cfg.rangoInstallationsPerVisit,minutes);
         end
-        subtitle(ax,sprintf('Free-flight hold buffer: %g m',out.assemblyHoldKOZ_m));
+        if cfg.ignoreAtlanteReserveForPlots
+            note = note+" | Atlante reserve disabled for preview";
+        end
+        subtitle(ax,note,'Interpreter','none');
+
+        if height(visits)>=2
+            early = visits(1:2,:);
+            zoomStart = min(early.LoadStart_s);
+            zoomEnd = max(early.BerthEnd_s);
+            for j = 1:height(early)
+                charge = out.chargeSummary;
+                nextLoad = visits.LoadStart_s(visits.Pair==early.Pair(j) & ...
+                    visits.Queue>early.Queue(j));
+                charge = charge(charge.Sender=="Atlante" & ...
+                    charge.Receiver=="Kiki "+early.Pair(j) & ...
+                    charge.Start_s>=early.BerthEnd_s(j) & ...
+                    charge.End_s<=min([nextLoad;Inf]),:);
+                if ~isempty(charge)
+                    [~,firstCharge] = min(charge.Start_s);
+                    zoomEnd = max(zoomEnd,charge.End_s(firstCharge));
+                end
+            end
+            zoomAx = tabAxes(group,"Module "+module+" | First two visits", ...
+                "Environment_Assembly_First_Two_Visits_"+module);
+            title(zoomAx,"Module "+module+" | First two assembly visits"+season);
+            zoomMinutes = [max(0,zoomStart/60-10),min(edges(end),zoomEnd/60)];
+            timelinePlot(zoomAx,edges,categories(:,vehicles),keys,colors,names(vehicles), ...
+                out.openItems,zoomMinutes);
+            zoomWork = work(work.Start_s>=zoomStart & work.End_s<=zoomEnd,:);
+            labelInstallationBlocks(zoomAx,zoomWork,extractAfter(zoomWork.Activity,name+" installation "));
+            subtitle(zoomAx,"Through the second visit's return and Atlante recharge");
+        end
+    end
+end
+if ~isempty(out.assemblySorties) && ~isempty(out.retrievalSummary)
+    first = out.assemblySorties(out.assemblySorties.Queue==1 & out.assemblySorties.Pair==1,:);
+    taxi = out.events(out.events.Vehicle=="Taxi" & out.events.Retrieval==1,:);
+    if ~isempty(first) && ~isempty(taxi)
+        moduleTimeline(group,edges,categories,keys,colors,names,out.openItems, ...
+            taxi,first.BerthEnd_s/60,out.retrievalSummary.Handover_s(1)/60);
     end
 end
 allocation(share,edges,categories,keys,colors,names);
+if cfg.rangoStaysOnHost
+    for pairId = 1:2
+        rango = "Rango "+pairId;
+        firstBatch = out.events(out.events.Vehicle==rango & out.events.Mode=="R4",:);
+        if isempty(firstBatch), continue; end
+        firstCharge = out.events(out.events.Vehicle==rango & ...
+            out.events.Activity=="Rango charging from Kiki at host" & ...
+            out.events.Start_s>=firstBatch.Start_s(1),:);
+        if isempty(firstCharge), continue; end
+        charge = firstCharge(1,:);
+        tag = "Environment_Rango_First_Batch_Charge";
+        if pairId==2, tag = tag+"_2"; end
+        ax = tabAxes(group,rango+" | First batch and recharge",tag);
+        pair = ismember(names,["Kiki "+pairId,rango]);
+        timelinePlot(ax,edges,categories(:,pair),keys,colors,names(pair),out.openItems, ...
+            [firstBatch.Start_s(1),charge.End_s]/60);
+        beforeCharge = firstBatch(firstBatch.End_s<=charge.Start_s,:);
+        if ~isempty(beforeCharge)
+            xline(ax,max(beforeCharge.End_s)/3600,':','Assembly work ends','HandleVisibility','off');
+        end
+        xline(ax,charge.Start_s/3600,':','Host recharge starts','HandleVisibility','off');
+        for i = 1:min(cfg.rangoInstallationsPerVisit,height(beforeCharge))
+            xline(ax,beforeCharge.Start_s(i)/3600,':',"Installation "+i,'HandleVisibility','off');
+        end
+    end
+end
 plot(soc,out.eps.t/60,out.eps.soc,'LineWidth',1.2);
 yline(soc,65,'k:','PM4 minimum SoC');
 legend(soc,names,'Location','best','NumColumns',3);
@@ -165,6 +338,46 @@ linkaxes([ops soc],'x');
 tabs = group.Children(:);
 group.SelectedTab = tabs(1);
 window.Visible = get(groot,'DefaultFigureVisible');
+end
+
+function work = tripInstallations(events,trip)
+work = events(events.Mode=="R4" & events.Vehicle=="Rango "+trip.Pair & ...
+    events.Start_s/60>=trip.InstallationStart_min-1e-8 & ...
+    events.Start_s/60<trip.InstallationEnd_min-1e-8,:);
+end
+
+function labelInstallationBlocks(ax,work,numbers)
+names = string(yticklabels(ax));
+rows = yticks(ax);
+for j = 1:height(work)
+    label = find(names==work.Vehicle(j),1);
+    if isempty(label), continue; end
+    row = rows(label);
+    bounds = [work.Start_s(j),work.End_s(j)]/3600;
+    for edge = bounds
+        line(ax,[edge edge],row+[-.32 .32],'Color','w','LineWidth',1.1, ...
+            'HandleVisibility','off');
+    end
+    text(ax,mean(bounds),row,numbers(j),'Color','w','HorizontalAlignment','center', ...
+        'VerticalAlignment','middle','FontWeight','bold','Clipping','on');
+end
+end
+
+function moduleTimeline(group,edges,category,keys,colors,names,issues,taxi,finish,handover)
+outbound = taxi.End_s(taxi.Activity=="Outbound Lambert")/60;
+inbound = taxi.End_s(taxi.Activity=="Return Lambert")/60;
+if isempty(outbound) || isempty(inbound), return; end
+ax = tabAxes(group,"Module 1 | Taxi RPO and one assembly cycle", ...
+    "Environment_Module_1_Taxi_RPO_Assembly");
+vehicles = ismember(names,["Taxi","Kiki 1","Rango 1"]);
+taxiEnd = max(taxi.End_s)/60;
+category(edges(1:end-1)>=taxiEnd-1e-8,names=="Taxi") = 1;
+timelinePlot(ax,edges,category(:,vehicles),keys,colors,names(vehicles),issues,[outbound(1) finish]);
+xline(ax,outbound(1)/60,':','Outbound RPO at client','HandleVisibility','off');
+xline(ax,inbound(1)/60,':','Inbound RPO at Atlante','HandleVisibility','off');
+if isfinite(handover)
+    xline(ax,handover/60,':','Taxi handover','HandleVisibility','off');
+end
 end
 
 function trajectoryTabs(group,replay,reference,out,solar,cfg,Re,kind)
@@ -342,16 +555,16 @@ end
 
 function [category,keys,colors] = timelineCategories(out,names)
 % Assign each interval exactly once per vehicle using the executed timeline.
-keys = ["Standby","Far-field transit","Sunlit RPO","Eclipse hold","Other hold", ...
-    "Loading / handover","Capture / installation","Charging","Refueling","Open state"];
+keys = ["Standby","Far-field transit","Sunlit RPO","Hold in eclipse","Hold in sunlight", ...
+    "Loading / handover","Capture / installation","Charging","Refueling","Open state", ...
+    "Rango charging via Kiki at host","RPO without sunlight gate","Attached standby","Carried by Kiki", ...
+    "At Atlante awaiting EPS clearance","Welding / cooldown","Post-charge cargo handover"];
 colors = [0.82 0.84 0.86;0.19 0.43 0.67;0.89 0.57 0.10;0.24 0.26 0.48; ...
-    0.43 0.50 0.67;0.55 0.36 0.67;0.15 0.56 0.54;0.29 0.62 0.36; ...
-    0.78 0.42 0.25;0.70 0.29 0.37];
+    0.94 0.42 0.69;0.55 0.36 0.67;0.15 0.56 0.54;0.29 0.62 0.36; ...
+    0.78 0.42 0.25;0.70 0.29 0.37; ...
+    0.04 0.43 0.29;0.73 0.48 0.18;0.60 0.68 0.75;0.55 0.56 0.72;0.70 0.56 0.41;0.44 0.77 0.74; ...
+    1.00 0.89 0.28];
 cadence = isfield(out,'roundTrips');
-if cadence
-    keys(end+1:end+3) = ["Rango charging via Kiki at host","RPO without sunlight gate","Attached standby"];
-    colors(end+1:end+3,:) = [0.04 0.43 0.29;0.73 0.48 0.18;0.60 0.68 0.75];
-end
 category = ones(size(out.eps.mode));
 mid = (out.eps.t(1:end-1)+out.eps.t(2:end))/2;
 for i=1:height(out.events)
@@ -363,26 +576,38 @@ for i=1:height(out.events)
     if e.SunRequired, code=3; end
     if any(e.Mode==["T1","T4"]), code=2; end
     if any(e.Mode==["T3","R4"]), code=7; end
+    if any(e.Mode==["R4e","R4c"]), code=16; end
     if any(e.Mode==["T6","K3","K5","R2"]) || ...
             contains(name,"deploy rango") || contains(name,"recover rango")
         code=6;
     end
-    if any(e.Mode==["K6","K7","R5"]) || contains(name,"top-up"), code=8; end
+    if any(e.Mode==["K6","K7","R5","R5c"]) || contains(name,"top-up"), code=8; end
     if any(e.Mode==["T9","T9b","A4","K8"]), code=9; end
     if startsWith(name,"attached wait") || startsWith(name,"eclipse wait") || ...
             contains(name,"hold") || name=="attached capture dwell"
         code=5;
     end
     if startsWith(name,"post-stop state open"), code=10; end
-    if cadence && code==1 && any(e.Mode==["K4l","K4e","T2","T5"])
+    if code==1 && any(e.Mode==["K4l","K4e","T2","T5"])
         code=12;
     end
-    if cadence && code==1 && contains(name,"attached standby"), code=13; end
-    if cadence && code==1 && (e.Mode=="K2" || contains(name,"retained at atlante berth"))
+    if code==1 && contains(name,"attached standby"), code=13; end
+    if e.Mode=="R8" && (name=="carried by kiki" || ...
+            contains(name,["retained delivery","retained return","(rango retained)"]))
+        code=14;
+    end
+    if code==1 && (e.Mode=="K2" || contains(name,"retained at atlante berth"))
         code=6;
     end
-    if cadence && contains(name,["at host charging rango","charging from kiki at host"])
+    if contains(name,["at host charging rango","charging from kiki at host"])
         code=11;
+    end
+    if any(name==["wait at atlante for a reserve-feasible transfer","at atlante awaiting shuttle window"])
+        code=15;
+    end
+    if (e.Mode=="K5" && endsWith(name,"next box handover to rango")) || ...
+            (e.Mode=="R2" && endsWith(name,"next box receive cargo"))
+        code=17;
     end
     category(k,v)=code;
     if code==5
@@ -404,6 +629,10 @@ end
 end
 
 function timelinePlot(ax,edges,category,keys,colors,names,issues,window)
+shown = ~strcmpi(names,"Atlante");
+names = names(shown);
+category = category(:,shown);
+handoverCode = find(keys=="Post-charge cargo handover",1);
 for v=1:numel(names)
     modes = category(:,v);
     if isempty(modes), continue; end
@@ -416,11 +645,23 @@ for v=1:numel(names)
         x = [a(active) b(active) b(active) a(active)]'/60;
         y = repmat(v+[-.32;-.32;.32;.32],1,nnz(active));
         patch(ax,x,y,colors(code,:),'EdgeColor','none','HandleVisibility','off');
+        if code==handoverCode
+            % Mark short handovers without stretching their actual duration.
+            midpoint = (edges(starts(active))+edges(stops(active)))/2;
+            visible = midpoint>=window(1) & midpoint<=window(2);
+            plot(ax,midpoint(visible)/60,repmat(v,nnz(visible),1),'ko', ...
+                'LineStyle','none','MarkerSize',5,'MarkerFaceColor',colors(code,:), ...
+                'HandleVisibility','off');
+        end
     end
 end
 handle = gobjects(numel(keys)+1,1);
 for k=1:numel(keys)
-    handle(k) = patch(ax,nan,nan,colors(k,:),'EdgeColor','none');
+    if k==handoverCode
+        handle(k) = plot(ax,nan,nan,'ko','MarkerSize',5,'MarkerFaceColor',colors(k,:));
+    else
+        handle(k) = patch(ax,nan,nan,colors(k,:),'EdgeColor','none');
+    end
 end
 for j=1:height(issues)
     v = find(names==issues.Vehicle(j),1);
@@ -438,6 +679,9 @@ xlabel(ax,'Hours since UTC epoch');
 end
 
 function allocation(ax,edges,category,keys,colors,names)
+shown = ~strcmpi(names,"Atlante");
+names = names(shown);
+category = category(:,shown);
 elapsed = diff(edges);
 duration = zeros(numel(names),numel(keys));
 if isempty(elapsed), return; end

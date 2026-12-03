@@ -1,7 +1,7 @@
-Vehicle,PV_m2,PV_Credited,Battery_kWh,BatteryBlock_kWh,BatteryBlock_kg,ChargeC_per_h,DischargeC_per_h,PointingFactor,ShadowFactor,Status
-Taxi,10,1,36.4,9.1,64.2,0.2,0.3333333333333333,0.7,0.95,"PM3 assumption; update pointing, pack design"
-Atlante,40,1,45.5,9.1,64.2,0.2,0.3333333333333333,0.65,0.9,"PM3 assumption; update pointing, pack design"
-Kiki 1,0.5,0,26.3872,0.1736,1.15,0.3333333333333333,0.3333333333333333,0,1,Auxiliary PV has no energy credit
-Kiki 2,0.5,0,26.3872,0.1736,1.15,0.3333333333333333,0.3333333333333333,0,1,Auxiliary PV has no energy credit
-Rango 1,0,0,10.2424,0.1736,1.15,0.3333333333333333,0.3333333333333333,0,1,PM3 59 block reference
-Rango 2,0,0,10.2424,0.1736,1.15,0.3333333333333333,0.3333333333333333,0,1,PM3 59 block reference
+Vehicle,PV_m2,PV_Credited,Battery_kWh,BatteryBlock_kWh,BatteryBlock_kg,ChargeC_per_h,DischargeC_per_h,PointingFactor,ShadowFactor,Status,BatteryEOLN1_kWh,MaxDoD,BatteryInstalledMass_kg
+Taxi,10.34,1,15.29,9.1,64.2,0.2,1,0.85,0.95,PM4 values dated 27 Nov,8.15,0.235,107.9
+Atlante,51.16,1,25.48,9.1,64.2,0.2,1,0.85,0.9,PM4 values dated 27 Nov,16.31,0.235,179.8
+Kiki 1,0,0,30.38,0.1736,1.15,0.333333333333333,0.333333333333333,0,1,28s25p ISS sizing case,23.33184,0.35,201.25
+Kiki 2,0,0,30.38,0.1736,1.15,0.333333333333333,0.333333333333333,0,1,28s25p ISS sizing case,23.33184,0.35,201.25
+Rango 1,0,0,9.0272,0.1736,1.15,0.333333333333333,0.333333333333333,0,1,16s13p ISS sizing case,6.66624,0.35,59.8
+Rango 2,0,0,9.0272,0.1736,1.15,0.333333333333333,0.333333333333333,0,1,16s13p ISS sizing case,6.66624,0.35,59.8

@@ -17,6 +17,22 @@ with the corresponding Phase A budget for an SSO run.
 The trial CSV records passes and first blockers. The convergence CSV shows
 acceptance and best and P95 modeled delta-v on nested subsets of the grid.
 The full EPS and sampled sunlight replay applies to the selected schedule.
+By default, `MA_main` deploys each Rango once and uses three installations
+per visit. Each delivered cargo batch supplies six visits by default.
+Set `cfg.assemblyVisitsPerDelivery` to match the actual carrier manifest.
+Kiki can start the outbound shuttle while Rango works, with the final
+approach reserved after assembly clears the host. Each pair returns to
+its original host berth for later handovers
+and Rango charging. Override `rangoInstallationsPerVisit`, `rangoAssembly_min`,
+or `rangoHostCharge_min` in the third argument to change the live timing.
+Set `cfg.kikiDepartureSearch_min` to a list of offsets to test later
+next-box shuttle departures. The scheduler recomputes the trajectory
+lighting, sizes the host recharge from the simulated Rango battery state,
+and accepts a visit only when the recharge reaches its target and the EPS
+reserve passes through Kiki's return. PM4 uses `rangoChargePolicy="nextBatch"`
+with an eight-hour standby allowance. Use `"full"` for a 100% target.
+The search retains the first passing offset
+at each visit and exports the tested cases to `Environment_kikiDepartureTrials.csv`.
 Vehicle totals reconcile known raw Phase A values by budget unit when the
 selected replay passes. Phase A margins and open items remain visible.
 
@@ -56,17 +72,19 @@ study = main_FABER_kiki_winter('Assembly_Host_Replay',[],[],resultsFolder,3,opti
 ```
 
 The sunlight case preserves the template waits. Set `respectSunlight=false`
-to omit those waits in a timing comparison. In the host case, Rango stays
-at the module location between visits by its assigned Kiki and returns on
-that pair's last trip for the module. Rango's recharge is a stationary service
+to omit those waits in a timing comparison. In the default host case, each
+Rango rides along on its pair's first delivery and stays on the structure
+while its Kiki shuttles subsequent modules. Rango's recharge is a stationary service
 at the host with its Kiki supplying power. Kiki itself can recharge at Atlante.
 The replay exports the timeline, per-trip installation times, and a charge
 ledger with the sender, receiver, and location. The cases are timing and
 energy screens using saved trajectories and do not qualify new RPO epochs.
-The `rangoWorkBetweenCharges_min` option defaults to 90 minutes per Rango.
-Installations stay intact, so charging occurs before any installation that
-would exceed this cumulative work limit. The EPS reserve can require earlier
-charging, and a resident-host plan can still fail the standby reserve check.
+Each host visit defaults to three 32.17-minute installations. Set
+`rangoInstallationsPerVisit` or `rangoAssembly_min` to change the batch.
+The work limit defaults to the duration of one full batch. Rango stays
+on the structure while Kiki shuttles and is recharged during a subsequent
+attached visit. Kiki can charge at Atlante after berthing. The EPS reserve
+can require earlier charging or block a visit if Rango cannot safely wait.
 Set `options.makePlots=false` for a trip-count sweep. The resulting
 `study.deliveryCapacity` reports the number of trips completed before each
 following Taxi handover and the remaining margin in minutes.
